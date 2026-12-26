@@ -1,12 +1,12 @@
 # Contexto del proyecto
 
-Actualizado: 28 de septiembre de 2026.
+Actualizado: 26 de diciembre de 2026.
 
 ## Producto y alcance
 
 Audio Atlas es una aplicación de escritorio local para catalogar, buscar, escuchar, etiquetar y reunir audios para composición y trabajo con Ableton Live. Indexa archivos donde están y guarda organización virtual en su catálogo. No mueve ni modifica originales.
 
-La implementación actual es el incremento 05: vertical ejecutable con waveform, loop A/B, colecciones, consultas guardadas, valoraciones, duplicados exactos reconciliados y respaldo/restauración del catálogo. La fase 1 completa de la propuesta todavía no está aceptada. No ampliar a análisis musical, IA, similitud, Link ni automatización del DAW antes de completar y verificar los fundamentos.
+La implementación actual es el incremento 06: vertical ejecutable con waveform, loop A/B, fades cortos de 5 ms, selector de salida de audio, colecciones, consultas guardadas, valoraciones, duplicados exactos reconciliados, respaldo/restauración (v2 y v3), gestión de fuentes/exclusiones y cola persistente de escaneo. La fase 1 completa de la propuesta todavía no está aceptada. No ampliar a análisis musical, IA, similitud, Link ni automatización del DAW antes de completar y verificar los fundamentos.
 
 ## Preferencias y decisiones vigentes
 
@@ -28,13 +28,15 @@ La implementación actual es el incremento 05: vertical ejecutable con waveform,
 | `src/app.css` | Diseño propio, oscuro y adaptable |
 | `src-tauri/src/lib.rs` | Arranque, registro de comandos y estado |
 | `src-tauri/src/commands.rs` | IPC, diálogos y coordinación de tareas |
-| `src-tauri/src/catalog.rs` | Persistencia, escaneo, consultas, colecciones, duplicados, anotaciones, exportación y pruebas |
-| `src-tauri/src/playback.rs` | Motor nativo controlado por canal de mensajes |
+| `src-tauri/src/catalog.rs` | Persistencia, escaneo con exclusiones, consultas, colecciones, duplicados, trabajos, anotaciones, exportación y pruebas |
+| `src-tauri/src/jobs.rs` | Coordinador de hilo único sobre la cola persistente `jobs` |
+| `src-tauri/src/playback.rs` | Motor nativo con `FadeSource`, selección de dispositivo y canal de mensajes |
 | `src-tauri/src/audio_stream.rs` | Decoder dedicado, FIFO fijo y repetición A/B |
 | `src-tauri/src/waveform.rs` | Envolvente multinivel acotada, hash y caché regenerable |
 | `src-tauri/examples/verify_codecs.rs` | Compatibilidad básica del corpus de siete formatos |
 | `src-tauri/migrations/001_catalog.sql` | roots, files, annotations, FTS y exports |
 | `src-tauri/migrations/002_phase1.sql` | colecciones, consultas guardadas, valoraciones, exclusiones y hashes |
+| `src-tauri/migrations/003_jobs.sql` | cola persistente de escaneo (`jobs`) |
 | `src-tauri/examples/verify_vertical.rs` | Comprobación aislada del catálogo y salida de audio |
 | `scripts/create-fixtures.py` | Generación reproducible de audios propios para pruebas |
 
@@ -52,7 +54,7 @@ La implementación actual es el incremento 05: vertical ejecutable con waveform,
 
 ## Desarrollo y comprobaciones
 
-Entorno usado: Node 25.6.0, npm 11.8.0, Rust/Cargo 1.95 y Command Line Tools de Xcode.
+Entorno usado: Node 26.12.1, npm 11.20.0, Rust/Cargo 1.95 y Command Line Tools de Xcode.
 
 ```sh
 npm ci

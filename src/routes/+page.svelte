@@ -15,6 +15,8 @@
     type SmartQuery,
     type DuplicateLocation,
     type DuplicateSummary,
+    type Job,
+    type AudioDevice,
     type Cursor,
     type Player,
     type Progress,
@@ -32,16 +34,22 @@
     duplicates: 0,
     matched: 0,
     next: null,
-    scanning: false
+    scanning: false,
+    activeJobs: 0,
+    queuePaused: false
   });
   let search = $state('');
   let searchInput: HTMLInputElement;
-  let view = $state<'all' | 'favorites' | 'tray' | 'collection' | 'duplicates'>(
-    'all'
-  );
+  let view = $state<
+    'all' | 'favorites' | 'tray' | 'collection' | 'duplicates' | 'jobs'
+  >('all');
   let selectedDuplicates = $state<DuplicateLocation[]>([]);
   let duplicateSummary = $state<DuplicateSummary | null>(null);
   let scanningDuplicates = $state(false);
+  let jobs = $state<Job[]>([]);
+  let audioDevices = $state<AudioDevice[]>([]);
+  let managingRoot = $state(false);
+  let exclusionsDraft = $state('');
   let rootId = $state<string | null>(null);
   let activeCollectionId = $state<string | null>(null);
   let format = $state('');
@@ -54,6 +62,7 @@
     position: 0,
     duration: 0,
     volume: 0.6,
+    device: null,
     loopRegion: null,
     underrunFrames: 0,
     error: null
@@ -103,6 +112,7 @@
         )
       : data.files
   );
+  const activeRoot = $derived(data.roots.find((r) => r.id === rootId) ?? null);
   const title = $derived(
     view === 'favorites'
       ? 'Tus favoritos'
@@ -110,12 +120,22 @@
         ? 'Bandeja de sesión'
         : view === 'duplicates'
           ? 'Archivos duplicados'
-          : view === 'collection'
-            ? (data.collections.find((c) => c.id === activeCollectionId)
-                ?.name ?? 'Colección')
-            : (data.roots.find((r) => r.id === rootId)?.name ??
-              'Todos los sonidos')
+          : view === 'jobs'
+            ? 'Cola de escaneo'
+            : view === 'collection'
+              ? (data.collections.find((c) => c.id === activeCollectionId)
+                  ?.name ?? 'Colección')
+              : (activeRoot?.name ?? 'Todos los sonidos')
   );
+  const jobLabels: Record<Job['status'], string> = {
+    queued: 'En cola',
+    running: 'Indexando',
+    paused: 'Pausada',
+    interrupted: 'Interrumpida',
+    completed: 'Completada',
+    canceled: 'Cancelada',
+    failed: 'Fallida'
+  };
 
   async function refresh(after: Cursor | null = cursor) {
     if (!desktop) return;
@@ -164,10 +184,124 @@
     activeCollectionId = collectionId;
     cursor = null;
     history = [];
+    managingRoot = false;
+    if (root) {
+      const target = data.roots.find((r) => r.id === root);
+      exclusionsDraft = (target?.exclusions ?? []).join(', ');
+    }
     if (next === 'duplicates') {
       void loadDuplicateSummary();
     }
+    if (next === 'jobs') {
+      void loadJobs();
+    }
     void refresh();
+  }
+  async function loadJobs() {
+    if (!desktop) return;
+    try {
+      jobs = await api.listJobs();
+    } catch (e) {
+      error = String(e);
+    }
+  }
+  async function loadAudioDevices() {
+    if (!desktop) return;
+    try {
+      audioDevices = await api.audioDevices();
+    } catch (e) {
+      error = String(e);
+    }
+  }
+  function openManageRoot() {
+    if (!activeRoot) return;
+    managingRoot = !managingRoot;
+    if (managingRoot) {
+      exclusionsDraft = activeRoot.exclusions.join(', ');
+    }
+  }
+  async function saveRootExclusions(rescanAfter = false) {
+    if (!activeRoot) return;
+    const patterns = exclusionsDraft
+      .split(/[\n,]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    await run(async () => {
+      const saved = await api.updateRootExclusions(activeRoot.id, patterns);
+      exclusionsDraft = saved.join(', ');
+      if (rescanAfter) {
+        await api.rescan(activeRoot.id);
+        notice = 'Exclusiones guardadas y reescaneo añadido a la cola.';
+        await loadJobs();
+      } else {
+        notice = 'Exclusiones de la fuente guardadas.';
+      }
+      await refresh();
+    });
+  }
+  async function removeCurrentRoot() {
+    if (!activeRoot) return;
+    if (
+      !window.confirm(
+        `¿Quitar la fuente "${activeRoot.name}" del catálogo? Sus archivos de audio en disco NO se eliminarán, pero se borrarán sus anotaciones y referencias en colecciones.`
+      )
+    )
+      return;
+    await run(async () => {
+      const removedId = activeRoot.id;
+      await api.removeRoot(removedId);
+      if (selected?.rootId === removedId) {
+        selected = null;
+        selectedDuplicates = [];
+      }
+      tray = tray.filter((f) => f.rootId !== removedId);
+      managingRoot = false;
+      notice =
+        'Fuente quitada del catálogo. Los originales permanecen intactos.';
+      navigate('all');
+    });
+  }
+  async function pauseQueueAction() {
+    await run(async () => {
+      await api.pauseQueue();
+      notice =
+        'Cola pausada. El escaneo actual se detendrá al terminar el archivo en curso.';
+      await loadJobs();
+      await refresh();
+    });
+  }
+  async function resumeQueueAction() {
+    await run(async () => {
+      await api.resumeQueue();
+      notice = 'Cola reanudada.';
+      await loadJobs();
+      await refresh();
+    });
+  }
+  async function retryJobAction(id: string) {
+    await run(async () => {
+      await api.retryJob(id);
+      notice = 'Trabajo vuelto a poner en cola.';
+      await loadJobs();
+      await refresh();
+    });
+  }
+  async function cancelJobAction(id: string) {
+    await run(async () => {
+      await api.cancelJob(id);
+      notice = 'Cancelación solicitada.';
+      await loadJobs();
+      await refresh();
+    });
+  }
+  async function clearFinishedJobsAction() {
+    await run(async () => {
+      const cleared = await api.clearFinishedJobs();
+      notice = cleared
+        ? `${cleared} trabajos finalizados eliminados del historial.`
+        : 'No había trabajos finalizados para limpiar.';
+      await loadJobs();
+    });
   }
   async function loadDuplicateSummary() {
     if (!desktop) return;
@@ -502,6 +636,14 @@
           'scan-finished',
           () => {
             void refresh();
+            if (view === 'jobs') void loadJobs();
+          }
+        ],
+        [
+          'jobs-updated',
+          () => {
+            void loadJobs();
+            void refresh();
           }
         ]
       ] as const) {
@@ -512,7 +654,7 @@
       if (!disposed) {
         const restoreError = await api.startupIssue();
         if (restoreError) error = restoreError;
-        await refresh();
+        await Promise.all([refresh(), loadJobs(), loadAudioDevices()]);
       }
     }
     void setup().catch((e) => {
@@ -526,7 +668,10 @@
           player = await api.player();
           if (player.error) error = player.error;
         }
-        if (data.scanning) await refresh();
+        if (data.scanning) {
+          await refresh();
+          if (view === 'jobs') await loadJobs();
+        }
       } catch (e) {
         error = String(e);
       } finally {
@@ -591,6 +736,11 @@
         onclick={() => navigate('duplicates')}
         ><Icon name="copy" />Duplicados<span class="nav-count"
           >{data.duplicates}</span
+        ></button
+      >
+      <button class:active={view === 'jobs'} onclick={() => navigate('jobs')}
+        ><Icon name="queue" />Cola<span class="nav-count"
+          >{data.activeJobs}</span
         ></button
       >
     </nav>
@@ -765,13 +915,19 @@
         <p class="eyebrow">REDESCUBRE TU COLECCIÓN</p>
         <h1>
           {title}<span class="heading-count"
-            >{view === 'tray' ? tray.length : data.matched}</span
+            >{view === 'tray'
+              ? tray.length
+              : view === 'jobs'
+                ? jobs.length
+                : data.matched}</span
           >
         </h1>
         <p>
           {view === 'tray'
             ? 'Reúne los sonidos que quieres llevar a tu próxima sesión.'
-            : 'Encuentra ese sonido. Dale una nueva vida.'}
+            : view === 'jobs'
+              ? 'Escaneos persistentes con pausa, cancelación y recuperación tras cierre.'
+              : 'Encuentra ese sonido. Dale una nueva vida.'}
         </p>
       </div>
       <button
@@ -829,17 +985,69 @@
         </button>
       {/if}
       {#if rootId}<button
+          class="icon-button"
+          title="Gestionar fuente y exclusiones"
+          aria-label="Gestionar fuente y exclusiones"
+          onclick={openManageRoot}><Icon name="settings" size={16} /></button
+        ><button
           class="icon-button refresh"
-          title="Volver a escanear esta fuente"
+          title="Añadir reescaneo a la cola"
           aria-label="Volver a escanear esta fuente"
           disabled={data.scanning}
           onclick={() =>
             run(async () => {
               await api.rescan(rootId!);
+              notice = 'Reescaneo añadido a la cola.';
+              await loadJobs();
               await refresh();
             })}><Icon name="refresh" /></button
         >{/if}
     </div>
+    {#if activeRoot && managingRoot && view === 'all'}
+      <div class="source-manage-panel">
+        <div class="source-manage-header">
+          <div>
+            <strong>{activeRoot.name}</strong>
+            <span class="source-manage-path">{activeRoot.path}</span>
+          </div>
+          <span class="source-manage-meta"
+            >{activeRoot.online ? 'Conectada' : 'Desconectada'} · Último escaneo:
+            {activeRoot.lastScan ?? 'pendiente'}</span
+          >
+        </div>
+        <label for="root-exclusions"
+          >Exclusiones (carpetas o patrones separados por comas o saltos de
+          línea)</label
+        >
+        <input
+          id="root-exclusions"
+          bind:value={exclusionsDraft}
+          placeholder="Backups, Ableton Project Info, *.tmp, temp/*"
+        />
+        <div class="source-manage-actions">
+          <button
+            type="button"
+            class="secondary"
+            onclick={() => saveRootExclusions(false)}
+            >Guardar exclusiones</button
+          >
+          <button
+            type="button"
+            class="primary"
+            onclick={() => saveRootExclusions(true)}
+            >Guardar y reescanear</button
+          >
+          <button
+            type="button"
+            class="text-button remove-col-btn"
+            style="margin: 0 0 0 auto;"
+            onclick={removeCurrentRoot}
+          >
+            <Icon name="trash" size={14} />Quitar del catálogo…
+          </button>
+        </div>
+      </div>
+    {/if}
     {#if savingQuery}
       <form
         class="inline-create-box"
@@ -904,197 +1112,301 @@
         >
       </div>{/if}
     <div class="notice" role="status">{notice}</div>
-    {#if data.scanning}<div class="scan-status">
+    {#if data.scanning || (data.queuePaused && data.activeJobs > 0)}<div
+        class="scan-status"
+      >
         <span class="status-dot"></span><span
-          >Indexando · {progress?.indexed ?? 0} archivos {progress?.errors
-            ? `· ${progress.errors} incidencias`
-            : ''}</span
-        ><button onclick={() => run(api.cancel)}>Detener</button>
+          >{data.queuePaused
+            ? `Cola pausada · ${data.activeJobs} trabajos pendientes`
+            : `Indexando · ${progress?.indexed ?? 0} archivos ${
+                progress?.errors ? `· ${progress.errors} incidencias` : ''
+              }`}</span
+        ><button onclick={() => navigate('jobs')}>Ver cola</button
+        >{#if data.queuePaused}<button onclick={resumeQueueAction}
+            >Reanudar</button
+          >{:else}<button onclick={pauseQueueAction}>Pausar</button><button
+            onclick={() => run(api.cancel)}>Detener</button
+          >{/if}
       </div>{/if}
     <div class="library-layout">
-      <section class="file-area" aria-label="Sonidos" aria-busy={loading}>
-        <div class="list-caption">
-          <span
-            >{view === 'tray'
-              ? 'SELECCIÓN DE LA SESIÓN'
-              : 'ARCHIVOS DE AUDIO'}</span
-          ><span
-            >{files.length
-              ? `${files.length} en esta página`
-              : 'Tu próximo hallazgo empieza aquí'}</span
-          >
-        </div>
-        {#if files.length}
-          <div class="table-scroll">
-            <table>
-              <caption class="visually-hidden"
-                >Archivos de audio de tu biblioteca</caption
-              ><thead
-                ><tr
-                  ><th scope="col">Nombre</th><th scope="col">Formato</th><th
-                    scope="col">Duración</th
-                  ><th scope="col" class="channels-column">Canales</th><th
-                    scope="col"
-                    ><span class="visually-hidden">Añadir a sesión</span></th
-                  ></tr
-                ></thead
-              ><tbody>
-                {#each files as file (file.id)}
-                  <tr class:selected={selected?.id === file.id}
-                    ><td
-                      ><button
-                        class="file-select"
-                        onclick={() => select(file)}
-                        ondblclick={() => play(file)}
-                        ><span
-                          class="file-icon"
-                          class:is-playing={player.fileId === file.id &&
-                            player.playing}
-                          ><Icon
-                            name={player.fileId === file.id && player.playing
-                              ? 'volume'
-                              : 'file'}
-                          /></span
-                        ><span
-                          ><strong>{file.name}</strong
-                          >{#if file.rating > 0}<span
-                              class="rating-badge"
-                              title="{file.rating} estrellas"
-                              >{'★'.repeat(file.rating)}</span
-                            >{/if}{#if file.duplicateCount > 0}<span
-                              class="badge-duplicate"
-                              title="{file.duplicateCount +
-                                1} copias idénticas en la biblioteca"
-                              ><Icon name="copy" size={11} />
-                              {file.duplicateCount + 1}</span
-                            >{/if}<small
-                            >{file.status !== 'ready'
-                              ? ({
-                                  offline: 'Fuente desconectada',
-                                  missing: 'Archivo no encontrado',
-                                  unsupported: 'No compatible'
-                                }[file.status] ?? file.status)
-                              : file.tags.length
-                                ? file.tags.join(' · ')
-                                : file.relativePath}</small
-                          ></span
-                        >{#if file.favorite}<span
-                            class="favorite-dot"
-                            aria-label="Favorito">♥</span
-                          >{/if}</button
-                      ></td
-                    ><td><span class="format-badge">{file.format}</span></td><td
-                      class="mono">{time(file.duration)}</td
-                    ><td class="channels-column muted"
-                      >{file.channels === 1
-                        ? 'Mono'
-                        : file.channels === 2
-                          ? 'Estéreo'
-                          : (file.channels ?? '—')}</td
-                    ><td
-                      ><button
-                        class="icon-button"
-                        aria-label={view === 'tray'
-                          ? `Quitar ${file.name} de la bandeja`
-                          : `Añadir ${file.name} a la bandeja`}
-                        onclick={() =>
-                          view === 'tray'
-                            ? (tray = tray.filter((f) => f.id !== file.id))
-                            : addToTray(file)}
-                        ><Icon
-                          name={view === 'tray'
-                            ? 'close'
-                            : tray.some((f) => f.id === file.id)
-                              ? 'check'
-                              : 'plus'}
-                          size={16}
-                        /></button
-                      ></td
-                    ></tr
-                  >
-                {/each}
-              </tbody>
-            </table>
-          </div>
-          {#if view !== 'tray'}<div class="pagination">
-              <button
-                disabled={!history.length}
-                onclick={() => {
-                  cursor = history[history.length - 1];
-                  history = history.slice(0, -1);
-                  void refresh();
-                }}>Anterior</button
-              ><span>Página {history.length + 1}</span><button
-                disabled={!data.next}
-                onclick={() => {
-                  history = [...history, cursor];
-                  cursor = data.next;
-                  void refresh();
-                }}>Siguiente</button
+      <section
+        class="file-area"
+        aria-label={view === 'jobs' ? 'Cola de escaneo' : 'Sonidos'}
+        aria-busy={loading}
+      >
+        {#if view === 'jobs'}
+          <div class="duplicate-summary-bar" style="margin: 16px 26px 12px;">
+            <div class="duplicate-summary-stats">
+              <span
+                >Estado: <strong
+                  >{data.queuePaused ? 'Pausada' : 'Activa'}</strong
+                ></span
               >
-            </div>{/if}
-        {:else}
-          <div class="empty-state">
-            <div class="atlas-art" aria-hidden="true">
-              <div class="orbit orbit-one"></div>
-              <div class="orbit orbit-two"></div>
-              <div class="orbit orbit-three"></div>
-              <span class="orbit-point"></span>
-              <div class="audio-symbol">
-                <span></span><span></span><span></span><span></span><span
-                ></span><span></span><span></span>
-              </div>
+              <span>•</span>
+              <span><strong>{data.activeJobs}</strong> pendientes</span>
+              <span>•</span>
+              <span><strong>{jobs.length}</strong> en historial</span>
             </div>
-            <p class="eyebrow">
-              {data.total || view !== 'all'
-                ? 'ESPACIO PARA DESCUBRIR'
-                : 'TODO EMPIEZA CON UN SONIDO'}
-            </p>
-            <h2>
-              {search || format || minRating
-                ? 'No encontramos coincidencias'
-                : view === 'favorites'
-                  ? 'Los sonidos que quieras volver a escuchar'
-                  : view === 'tray'
-                    ? 'Prepara tu próxima sesión'
-                    : view === 'duplicates'
-                      ? 'No se han detectado duplicados'
-                      : view === 'collection'
-                        ? 'Colección vacía'
-                        : 'Tu universo sonoro, en un solo lugar.'}
-            </h2>
-            <p>
-              {search || format || minRating
-                ? 'Prueba otra búsqueda o cambia los filtros.'
-                : view === 'favorites'
-                  ? 'Marca un sonido con el corazón del inspector para guardarlo aquí.'
-                  : view === 'tray'
-                    ? 'Añade sonidos desde la biblioteca y exporta una selección de copias.'
-                    : view === 'duplicates'
-                      ? 'Todos los archivos analizados en tu biblioteca tienen contenidos únicos.'
-                      : view === 'collection'
-                        ? 'Añade sonidos a esta colección desde el inspector lateral.'
-                        : 'Conecta una carpeta para explorar, escuchar y organizar tus audios, sin mover los originales.'}
-            </p>
-            {#if !search && !format && !minRating && view === 'all'}<button
-                class="primary"
-                onclick={addFolder}
-                disabled={!desktop || busy || data.scanning}
-                ><Icon name="folder" size={17} />Conectar mi primera carpeta</button
-              ><span class="supported"
-                >WAV · AIFF · FLAC · MP3 · M4A · AAC · OGG*</span
-              ><small class="compatibility"
-                >* Compatibilidad según el códec del archivo.</small
-              >{:else if search || format || minRating}<button
+            <div style="display: flex; gap: 8px;">
+              {#if data.queuePaused}
+                <button
+                  type="button"
+                  class="primary"
+                  style="padding: 4px 10px; font-size: 0.78rem; min-height: 30px;"
+                  onclick={resumeQueueAction}>Reanudar cola</button
+                >
+              {:else}
+                <button
+                  type="button"
+                  class="secondary"
+                  style="padding: 4px 10px; font-size: 0.78rem; min-height: 30px;"
+                  onclick={pauseQueueAction}>Pausar cola</button
+                >
+              {/if}
+              <button
+                type="button"
                 class="secondary"
-                onclick={() => {
-                  search = '';
-                  format = '';
-                  minRating = 0;
-                  searchChanged();
-                }}>Limpiar filtros</button
-              >{/if}
+                style="padding: 4px 10px; font-size: 0.78rem; min-height: 30px;"
+                onclick={clearFinishedJobsAction}>Limpiar finalizados</button
+              >
+            </div>
           </div>
+          {#if jobs.length}
+            <div class="jobs-list">
+              {#each jobs as job (job.id)}
+                <article class="job-row">
+                  <div class="job-main">
+                    <div class="job-title">
+                      <strong>{job.rootName ?? 'Fuente eliminada'}</strong>
+                      <span class="job-status job-status-{job.status}"
+                        >{jobLabels[job.status]}</span
+                      >
+                    </div>
+                    <p class="job-meta">
+                      {job.indexed} indexados · {job.errors} incidencias · {job.skipped}
+                      omitidos · intento {job.attempts}/{job.maxAttempts}
+                    </p>
+                    {#if job.current && job.status === 'running'}
+                      <p class="job-detail">{job.current}</p>
+                    {/if}
+                    {#if job.error}
+                      <p class="job-error">{job.error}</p>
+                    {/if}
+                  </div>
+                  <div class="job-actions">
+                    {#if job.status === 'failed' || job.status === 'canceled' || job.status === 'interrupted' || job.status === 'paused'}
+                      <button
+                        type="button"
+                        class="secondary"
+                        onclick={() => retryJobAction(job.id)}>Reanudar</button
+                      >
+                    {/if}
+                    {#if job.status === 'queued' || job.status === 'running' || job.status === 'paused' || job.status === 'interrupted'}
+                      <button
+                        type="button"
+                        class="text-button remove-col-btn"
+                        style="margin: 0;"
+                        onclick={() => cancelJobAction(job.id)}>Cancelar</button
+                      >
+                    {/if}
+                  </div>
+                </article>
+              {/each}
+            </div>
+          {:else}
+            <div class="empty-state">
+              <p class="eyebrow">COLA PERSISTENTE</p>
+              <h2>No hay trabajos en el historial</h2>
+              <p>
+                Cuando añadas una carpeta o solicites un reescaneo, su progreso
+                quedará registrado aquí.
+              </p>
+            </div>
+          {/if}
+        {:else}
+          <div class="list-caption">
+            <span
+              >{view === 'tray'
+                ? 'SELECCIÓN DE LA SESIÓN'
+                : 'ARCHIVOS DE AUDIO'}</span
+            ><span
+              >{files.length
+                ? `${files.length} en esta página`
+                : 'Tu próximo hallazgo empieza aquí'}</span
+            >
+          </div>
+          {#if files.length}
+            <div class="table-scroll">
+              <table>
+                <caption class="visually-hidden"
+                  >Archivos de audio de tu biblioteca</caption
+                ><thead
+                  ><tr
+                    ><th scope="col">Nombre</th><th scope="col">Formato</th><th
+                      scope="col">Duración</th
+                    ><th scope="col" class="channels-column">Canales</th><th
+                      scope="col"
+                      ><span class="visually-hidden">Añadir a sesión</span></th
+                    ></tr
+                  ></thead
+                ><tbody>
+                  {#each files as file (file.id)}
+                    <tr class:selected={selected?.id === file.id}
+                      ><td
+                        ><button
+                          class="file-select"
+                          onclick={() => select(file)}
+                          ondblclick={() => play(file)}
+                          ><span
+                            class="file-icon"
+                            class:is-playing={player.fileId === file.id &&
+                              player.playing}
+                            ><Icon
+                              name={player.fileId === file.id && player.playing
+                                ? 'volume'
+                                : 'file'}
+                            /></span
+                          ><span
+                            ><strong>{file.name}</strong
+                            >{#if file.rating > 0}<span
+                                class="rating-badge"
+                                title="{file.rating} estrellas"
+                                >{'★'.repeat(file.rating)}</span
+                              >{/if}{#if file.duplicateCount > 0}<span
+                                class="badge-duplicate"
+                                title="{file.duplicateCount +
+                                  1} copias idénticas en la biblioteca"
+                                ><Icon name="copy" size={11} />
+                                {file.duplicateCount + 1}</span
+                              >{/if}<small
+                              >{file.status !== 'ready'
+                                ? ({
+                                    offline: 'Fuente desconectada',
+                                    missing: 'Archivo no encontrado',
+                                    unsupported: 'No compatible'
+                                  }[file.status] ?? file.status)
+                                : file.tags.length
+                                  ? file.tags.join(' · ')
+                                  : file.relativePath}</small
+                            ></span
+                          >{#if file.favorite}<span
+                              class="favorite-dot"
+                              aria-label="Favorito">♥</span
+                            >{/if}</button
+                        ></td
+                      ><td><span class="format-badge">{file.format}</span></td
+                      ><td class="mono">{time(file.duration)}</td><td
+                        class="channels-column muted"
+                        >{file.channels === 1
+                          ? 'Mono'
+                          : file.channels === 2
+                            ? 'Estéreo'
+                            : (file.channels ?? '—')}</td
+                      ><td
+                        ><button
+                          class="icon-button"
+                          aria-label={view === 'tray'
+                            ? `Quitar ${file.name} de la bandeja`
+                            : `Añadir ${file.name} a la bandeja`}
+                          onclick={() =>
+                            view === 'tray'
+                              ? (tray = tray.filter((f) => f.id !== file.id))
+                              : addToTray(file)}
+                          ><Icon
+                            name={view === 'tray'
+                              ? 'close'
+                              : tray.some((f) => f.id === file.id)
+                                ? 'check'
+                                : 'plus'}
+                            size={16}
+                          /></button
+                        ></td
+                      ></tr
+                    >
+                  {/each}
+                </tbody>
+              </table>
+            </div>
+            {#if view !== 'tray'}<div class="pagination">
+                <button
+                  disabled={!history.length}
+                  onclick={() => {
+                    cursor = history[history.length - 1];
+                    history = history.slice(0, -1);
+                    void refresh();
+                  }}>Anterior</button
+                ><span>Página {history.length + 1}</span><button
+                  disabled={!data.next}
+                  onclick={() => {
+                    history = [...history, cursor];
+                    cursor = data.next;
+                    void refresh();
+                  }}>Siguiente</button
+                >
+              </div>{/if}
+          {:else}
+            <div class="empty-state">
+              <div class="atlas-art" aria-hidden="true">
+                <div class="orbit orbit-one"></div>
+                <div class="orbit orbit-two"></div>
+                <div class="orbit orbit-three"></div>
+                <span class="orbit-point"></span>
+                <div class="audio-symbol">
+                  <span></span><span></span><span></span><span></span><span
+                  ></span><span></span><span></span>
+                </div>
+              </div>
+              <p class="eyebrow">
+                {data.total || view !== 'all'
+                  ? 'ESPACIO PARA DESCUBRIR'
+                  : 'TODO EMPIEZA CON UN SONIDO'}
+              </p>
+              <h2>
+                {search || format || minRating
+                  ? 'No encontramos coincidencias'
+                  : view === 'favorites'
+                    ? 'Los sonidos que quieras volver a escuchar'
+                    : view === 'tray'
+                      ? 'Prepara tu próxima sesión'
+                      : view === 'duplicates'
+                        ? 'No se han detectado duplicados'
+                        : view === 'collection'
+                          ? 'Colección vacía'
+                          : 'Tu universo sonoro, en un solo lugar.'}
+              </h2>
+              <p>
+                {search || format || minRating
+                  ? 'Prueba otra búsqueda o cambia los filtros.'
+                  : view === 'favorites'
+                    ? 'Marca un sonido con el corazón del inspector para guardarlo aquí.'
+                    : view === 'tray'
+                      ? 'Añade sonidos desde la biblioteca y exporta una selección de copias.'
+                      : view === 'duplicates'
+                        ? 'Todos los archivos analizados en tu biblioteca tienen contenidos únicos.'
+                        : view === 'collection'
+                          ? 'Añade sonidos a esta colección desde el inspector lateral.'
+                          : 'Conecta una carpeta para explorar, escuchar y organizar tus audios, sin mover los originales.'}
+              </p>
+              {#if !search && !format && !minRating && view === 'all'}<button
+                  class="primary"
+                  onclick={addFolder}
+                  disabled={!desktop || busy || data.scanning}
+                  ><Icon name="folder" size={17} />Conectar mi primera carpeta</button
+                ><span class="supported"
+                  >WAV · AIFF · FLAC · MP3 · M4A · AAC · OGG*</span
+                ><small class="compatibility"
+                  >* Compatibilidad según el códec del archivo.</small
+                >{:else if search || format || minRating}<button
+                  class="secondary"
+                  onclick={() => {
+                    search = '';
+                    format = '';
+                    minRating = 0;
+                    searchChanged();
+                  }}>Limpiar filtros</button
+                >{/if}
+            </div>
+          {/if}
         {/if}
       </section>
       <aside class="inspector" aria-label="Inspector del sonido">
@@ -1361,6 +1673,26 @@
       </div>
     </div>
     <div class="volume">
+      <label class="visually-hidden" for="audio-device">Salida de audio</label>
+      <select
+        id="audio-device"
+        class="device-select"
+        value={player.device ?? ''}
+        disabled={!desktop}
+        onfocus={() => void loadAudioDevices()}
+        onchange={(e) =>
+          control({
+            action: 'setDevice',
+            value: e.currentTarget.value || null
+          })}
+      >
+        <option value="">Salida predeterminada</option>
+        {#each audioDevices as dev (dev.name)}
+          <option value={dev.name}
+            >{dev.name}{dev.isDefault ? ' (sistema)' : ''}</option
+          >
+        {/each}
+      </select>
       <Icon name="volume" size={17} /><label
         class="visually-hidden"
         for="volume">Volumen de preescucha</label

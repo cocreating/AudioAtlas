@@ -1,18 +1,17 @@
 pub mod audio_stream;
 pub mod catalog;
 mod commands;
+pub mod jobs;
 pub mod playback;
 pub mod waveform;
 
-use std::sync::{atomic::AtomicBool, Arc};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 pub struct AppState {
     pub catalog: catalog::Catalog,
+    pub jobs: jobs::JobRunner,
     pub playback: playback::Playback,
     pub waveforms: waveform::Waveforms,
-    pub scanning: Arc<AtomicBool>,
-    pub cancel_scan: Arc<AtomicBool>,
     pub startup_issue: Option<String>,
 }
 
@@ -36,13 +35,28 @@ pub fn run() {
                     Some(format!("No se aplicó la restauración: {error}"))
                 }
             };
+            let catalog = catalog::Catalog::open(directory.join("catalog.sqlite"))
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            let handle = app.handle().clone();
+            let runner = jobs::JobRunner::start(catalog.clone(), move |event| match event {
+                jobs::JobEvent::Progress(progress) => {
+                    let _ = handle.emit("scan-progress", progress);
+                }
+                jobs::JobEvent::Error(error) => {
+                    let _ = handle.emit("scan-error", error);
+                }
+                jobs::JobEvent::Finished => {
+                    let _ = handle.emit("scan-finished", ());
+                }
+                jobs::JobEvent::Updated => {
+                    let _ = handle.emit("jobs-updated", ());
+                }
+            });
             app.manage(AppState {
-                catalog: catalog::Catalog::open(directory.join("catalog.sqlite"))
-                    .map_err(|e| std::io::Error::other(e.to_string()))?,
+                catalog,
+                jobs: runner,
                 playback: playback::Playback::start(),
                 waveforms: waveform::Waveforms::new(app.path().app_cache_dir()?.join("waveforms")),
-                scanning: Arc::new(AtomicBool::new(false)),
-                cancel_scan: Arc::new(AtomicBool::new(false)),
                 startup_issue,
             });
             Ok(())
@@ -52,10 +66,19 @@ pub fn run() {
             commands::choose_root,
             commands::rescan,
             commands::cancel_scan,
+            commands::update_root_exclusions,
+            commands::remove_root,
+            commands::list_jobs,
+            commands::pause_queue,
+            commands::resume_queue,
+            commands::retry_job,
+            commands::cancel_job,
+            commands::clear_finished_jobs,
             commands::annotate,
             commands::play,
             commands::transport,
             commands::player_state,
+            commands::audio_devices,
             commands::export_files,
             commands::backup_catalog,
             commands::prepare_catalog_restore,

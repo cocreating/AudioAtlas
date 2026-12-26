@@ -1,8 +1,17 @@
 # Avance y continuidad
 
-Actualizado: 28 de septiembre de 2026.
+Actualizado: 26 de diciembre de 2026.
 
-## Incremento 05 · consistencia de duplicados y respaldo del catálogo
+## Incremento 06 · gestión de fuentes, cola persistente, fades y selección de salida
+
+- Migración `003_jobs.sql` (`user_version = 3`): tabla persistente `jobs` con estados `queued`, `running`, `paused`, `interrupted`, `completed`, `canceled` y `failed`, índices por estado/prioridad y por fuente. `validate_catalog_snapshot` acepta respaldos v2 (9 tablas) y v3 (10 tablas); `apply_pending_restore` migra automáticamente respaldos v2 restaurados a v3.
+- Gestión de fuentes en `catalog.rs`: exclusiones glob configurables (`*`, `?`, insensibles a mayúsculas) aplicadas al recorrer directorios y archivos sin descender en carpetas excluidas; `remove_root` transaccional que elimina sólo los registros del catálogo (bloqueando si hay un escaneo activo) y deja los audios originales intactos.
+- Coordinador de cola persistente (`src-tauri/src/jobs.rs`): worker único con deduplicación por fuente, pausa cooperativa entre archivos, cancelación, reintentos acotados (`max_attempts = 3`) para errores transitorios y recuperación de trabajos `running` como `interrupted` al arrancar la app.
+- Motor de audio (`src-tauri/src/playback.rs`): `FadeSource` lineal de 5 ms sin asignaciones dinámicas para reducir clics al iniciar, reanudar, hacer seek, pausar o detener (con fallback instantáneo en streams no seekables); listado y selección de dispositivo de salida vía `rodio::cpal` con callback de errores de stream.
+- UI Svelte 5: botón de gestión de fuente y exclusiones en la barra de herramientas, vista **Cola** con pausa/reanudación/reintento/cancelación/limpieza y selector de salida de audio en el reproductor inferior.
+- Validación: `npm run check` (0 errores, 0 advertencias), `npm run build`, `cargo clippy --all-targets -- -D warnings` (sin advertencias), 19 pruebas unitarias Rust satisfactorias, `verify_vertical --audio` correcto a volumen cero y bundle macOS debug (`41,08 MiB`). Sin revisión visual interactiva del incremento 06, escucha humana, prueba en Live ni benchmark formal.
+
+## Incremento 05 · consistencia de duplicados y respaldo del catálogo (histórico)
 
 - Se invalida `file_contents` cuando cambia el tamaño/mtime del audio o desaparece en un escaneo completo. El reanálisis también revisa los vínculos existentes contra el disco y evita registrar hashes si el archivo cambia durante su lectura. Se conservan IDs y anotaciones.
 - Copia del catálogo mediante la API online backup de SQLite con WAL, validación de integridad/esquema y publicación sin sobrescritura en una carpeta elegida. Restauración preparada desde archivo validado y aplicada al siguiente arranque, con copia previa de recuperación y aviso en la UI si falla. Los audios permanecen fuera del respaldo.
@@ -110,10 +119,10 @@ La última compilación incluye el ajuste para mantener bandeja y reproductor vi
 
 ## Límites actuales
 
-- El escaneo no tiene watcher, cola persistente, timeout/cancelación dentro del decoder, exclusiones configurables, retirada de fuentes ni identidad de volumen UUID.
+- El escaneo no tiene watcher, timeout/cancelación dentro del decoder ni identidad de volumen UUID.
 - Hay paginación acotada, no tabla virtualizada ni cancelación real de SQL.
-- Faltan fades, selección/recuperación de salida, downmix multicanal y regiones persistentes. Waveform y loop temporal están implementados en el incremento 02.
-- Colecciones, consultas guardadas, rating, duplicados exactos y respaldo/restauración del catálogo tienen interfaz y backend. Persistencia de bandeja sigue pendiente.
+- Faltan escucha validada de fades, prueba en hardware real de desconexión de salida, downmix multicanal y regiones persistentes. Waveform y loop temporal están implementados en el incremento 02; fades de 5 ms y selección de salida en el incremento 06.
+- Colecciones, consultas guardadas, rating, duplicados exactos, respaldo/restauración del catálogo (v2 y v3), gestión de fuentes/exclusiones y cola persistente tienen interfaz y backend. Persistencia de bandeja sigue pendiente.
 - La exportación todavía no comprueba espacio antes del lote ni muestra progreso/cancelación.
 - La distribución de FFmpeg/ffprobe, el inventario transitivo de licencias, la firma/notarización y el arrastre nativo a Live siguen pendientes.
 

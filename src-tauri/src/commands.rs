@@ -1,12 +1,11 @@
 use crate::{
     catalog::{
-        Annotation, Collection, DuplicateLocation, DuplicateSummary, ExportResult, Library, Query,
-        SmartQuery,
+        Annotation, Collection, DuplicateLocation, DuplicateSummary, ExportResult, Job, Library,
+        Query, SmartQuery,
     },
-    playback::{Control, PlayerState},
+    playback::{AudioDevice, Control, PlayerState},
     AppState,
 };
-use std::sync::atomic::Ordering;
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_dialog::DialogExt;
 
@@ -17,38 +16,28 @@ async fn blocking<T: Send + 'static>(
         .await
         .map_err(|e| e.to_string())?
 }
-fn scan(app: AppHandle, root_id: String) -> Result<(), String> {
-    let state = app.state::<AppState>();
-    if state.scanning.swap(true, Ordering::SeqCst) {
-        return Err("Ya hay un escaneo en curso".into());
-    }
-    state.cancel_scan.store(false, Ordering::SeqCst);
-    let catalog = state.catalog.clone();
-    let cancel = state.cancel_scan.clone();
-    let scanning = state.scanning.clone();
-    std::thread::spawn(move || {
-        let result = catalog.scan(&root_id, &cancel, |p| {
-            let _ = app.emit("scan-progress", p);
-        });
-        scanning.store(false, Ordering::SeqCst);
-        if let Err(error) = result {
-            let _ = app.emit("scan-error", error.to_string());
-        }
-        let _ = app.emit("scan-finished", ());
-    });
-    Ok(())
+
+fn enqueue_scan(app: &AppHandle, root_id: &str) -> Result<Job, String> {
+    let job = app.state::<AppState>().jobs.enqueue_scan(root_id)?;
+    let _ = app.emit("jobs-updated", ());
+    Ok(job)
 }
+
 #[tauri::command]
 pub async fn library(app: AppHandle, query: Query) -> Result<Library, String> {
-    let catalog = app.state::<AppState>().catalog.clone();
-    let scanning = app.state::<AppState>().scanning.load(Ordering::SeqCst);
+    let state = app.state::<AppState>();
+    let catalog = state.catalog.clone();
+    let scanning = state.jobs.is_running();
+    let queue_paused = state.jobs.is_paused();
     blocking(move || {
         let mut result = catalog.query(query).map_err(|e| e.to_string())?;
         result.scanning = scanning;
+        result.queue_paused = queue_paused;
         Ok(result)
     })
     .await
 }
+
 #[tauri::command]
 pub async fn choose_root(app: AppHandle) -> Result<Option<String>, String> {
     let dialog_app = app.clone();
@@ -64,24 +53,93 @@ pub async fn choose_root(app: AppHandle) -> Result<Option<String>, String> {
     let path = root.into_path().map_err(|e| e.to_string())?;
     let catalog = app.state::<AppState>().catalog.clone();
     let id = blocking(move || catalog.add_root(&path).map_err(|e| e.to_string())).await?;
-    scan(app, id.clone())?;
+    enqueue_scan(&app, &id)?;
     Ok(Some(id))
 }
+
 #[tauri::command]
-pub fn rescan(app: AppHandle, root_id: String) -> Result<(), String> {
-    scan(app, root_id)
+pub fn rescan(app: AppHandle, root_id: String) -> Result<Job, String> {
+    enqueue_scan(&app, &root_id)
 }
+
 #[tauri::command]
 pub fn cancel_scan(app: AppHandle) {
-    app.state::<AppState>()
-        .cancel_scan
-        .store(true, Ordering::SeqCst);
+    app.state::<AppState>().jobs.cancel_active();
+    let _ = app.emit("jobs-updated", ());
 }
+
+#[tauri::command]
+pub async fn update_root_exclusions(
+    app: AppHandle,
+    id: String,
+    exclusions: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let catalog = app.state::<AppState>().catalog.clone();
+    blocking(move || {
+        catalog
+            .update_root_exclusions(&id, &exclusions)
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn remove_root(app: AppHandle, id: String) -> Result<(), String> {
+    let catalog = app.state::<AppState>().catalog.clone();
+    blocking(move || catalog.remove_root(&id).map_err(|e| e.to_string())).await?;
+    let _ = app.emit("jobs-updated", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn list_jobs(app: AppHandle) -> Result<Vec<Job>, String> {
+    let jobs = app.state::<AppState>().jobs.clone();
+    blocking(move || jobs.list_jobs()).await
+}
+
+#[tauri::command]
+pub fn pause_queue(app: AppHandle) {
+    app.state::<AppState>().jobs.pause();
+    let _ = app.emit("jobs-updated", ());
+}
+
+#[tauri::command]
+pub fn resume_queue(app: AppHandle) -> Result<(), String> {
+    app.state::<AppState>().jobs.resume()?;
+    let _ = app.emit("jobs-updated", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn retry_job(app: AppHandle, id: String) -> Result<Job, String> {
+    let jobs = app.state::<AppState>().jobs.clone();
+    let job = blocking(move || jobs.retry_job(&id)).await?;
+    let _ = app.emit("jobs-updated", ());
+    Ok(job)
+}
+
+#[tauri::command]
+pub async fn cancel_job(app: AppHandle, id: String) -> Result<(), String> {
+    let jobs = app.state::<AppState>().jobs.clone();
+    blocking(move || jobs.cancel_job(&id)).await?;
+    let _ = app.emit("jobs-updated", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn clear_finished_jobs(app: AppHandle) -> Result<usize, String> {
+    let jobs = app.state::<AppState>().jobs.clone();
+    let cleared = blocking(move || jobs.clear_finished()).await?;
+    let _ = app.emit("jobs-updated", ());
+    Ok(cleared)
+}
+
 #[tauri::command]
 pub async fn annotate(app: AppHandle, id: String, annotation: Annotation) -> Result<(), String> {
     let catalog = app.state::<AppState>().catalog.clone();
     blocking(move || catalog.annotate(&id, annotation).map_err(|e| e.to_string())).await
 }
+
 #[tauri::command]
 pub async fn play(app: AppHandle, id: String) -> Result<(), String> {
     let catalog = app.state::<AppState>().catalog.clone();
@@ -92,16 +150,24 @@ pub async fn play(app: AppHandle, id: String) -> Result<(), String> {
     })
     .await
 }
+
 #[tauri::command]
 pub async fn transport(app: AppHandle, control: Control) -> Result<(), String> {
     let player = app.state::<AppState>().playback.clone();
     blocking(move || player.control(control)).await
 }
+
 #[tauri::command]
 pub async fn player_state(app: AppHandle) -> Result<PlayerState, String> {
     let player = app.state::<AppState>().playback.clone();
     blocking(move || player.state()).await
 }
+
+#[tauri::command]
+pub async fn audio_devices() -> Result<Vec<AudioDevice>, String> {
+    blocking(crate::playback::list_audio_devices).await
+}
+
 #[tauri::command]
 pub async fn export_files(
     app: AppHandle,
@@ -129,6 +195,7 @@ pub async fn export_files(
     })
     .await
 }
+
 #[tauri::command]
 pub async fn backup_catalog(app: AppHandle) -> Result<Option<String>, String> {
     let dialog_app = app.clone();
@@ -153,9 +220,10 @@ pub async fn backup_catalog(app: AppHandle) -> Result<Option<String>, String> {
     })
     .await
 }
+
 #[tauri::command]
 pub async fn prepare_catalog_restore(app: AppHandle) -> Result<bool, String> {
-    if app.state::<AppState>().scanning.load(Ordering::SeqCst) {
+    if app.state::<AppState>().jobs.is_running() {
         return Err("Espera a que termine el escaneo".into());
     }
     let dialog_app = app.clone();
@@ -180,10 +248,12 @@ pub async fn prepare_catalog_restore(app: AppHandle) -> Result<bool, String> {
     })
     .await
 }
+
 #[tauri::command]
 pub fn startup_issue(app: AppHandle) -> Option<String> {
     app.state::<AppState>().startup_issue.clone()
 }
+
 #[tauri::command]
 pub async fn reveal(app: AppHandle, id: String) -> Result<(), String> {
     let catalog = app.state::<AppState>().catalog.clone();
@@ -220,6 +290,7 @@ pub async fn waveform(app: AppHandle, id: String) -> Result<crate::waveform::Wav
     })
     .await
 }
+
 #[tauri::command]
 pub fn cancel_waveform(app: AppHandle) {
     app.state::<AppState>().waveforms.cancel();

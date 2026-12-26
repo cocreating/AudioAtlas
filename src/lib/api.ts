@@ -6,6 +6,41 @@ export interface Root {
   path: string;
   online: boolean;
   count: number;
+  exclusions: string[];
+  lastScan: string | null;
+  volumeUuid: string | null;
+}
+
+export interface Job {
+  id: string;
+  kind: string;
+  rootId: string | null;
+  rootName: string | null;
+  status:
+    | 'queued'
+    | 'running'
+    | 'paused'
+    | 'completed'
+    | 'canceled'
+    | 'failed'
+    | 'interrupted';
+  priority: number;
+  attempts: number;
+  maxAttempts: number;
+  indexed: number;
+  errors: number;
+  skipped: number;
+  current: string;
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
+export interface AudioDevice {
+  name: string;
+  isDefault: boolean;
 }
 
 export interface Collection {
@@ -77,6 +112,8 @@ export interface Library {
   matched: number;
   next: Cursor | null;
   scanning: boolean;
+  activeJobs: number;
+  queuePaused: boolean;
 }
 
 export interface LoopRegion {
@@ -99,6 +136,7 @@ export interface Player {
   position: number;
   duration: number;
   volume: number;
+  device: string | null;
   loopRegion: LoopRegion | null;
   underrunFrames: number;
   error: string | null;
@@ -129,6 +167,7 @@ export interface ExportResult {
 export type Control =
   | { action: 'pause' | 'resume' | 'stop' }
   | { action: 'seek' | 'volume'; value: number }
+  | { action: 'setDevice'; value: string | null }
   | { action: 'setLoop'; value: { fileId: string; region: LoopRegion | null } };
 
 export const native = isTauri;
@@ -145,13 +184,23 @@ export const api = {
     after: Cursor | null;
   }) => invoke<Library>('library', { query }),
   chooseRoot: () => invoke<string | null>('choose_root'),
-  rescan: (rootId: string) => invoke<void>('rescan', { rootId }),
+  rescan: (rootId: string) => invoke<Job>('rescan', { rootId }),
   cancel: () => invoke<void>('cancel_scan'),
+  updateRootExclusions: (id: string, exclusions: string[]) =>
+    invoke<string[]>('update_root_exclusions', { id, exclusions }),
+  removeRoot: (id: string) => invoke<void>('remove_root', { id }),
+  listJobs: () => invoke<Job[]>('list_jobs'),
+  pauseQueue: () => invoke<void>('pause_queue'),
+  resumeQueue: () => invoke<void>('resume_queue'),
+  retryJob: (id: string) => invoke<Job>('retry_job', { id }),
+  cancelJob: (id: string) => invoke<void>('cancel_job', { id }),
+  clearFinishedJobs: () => invoke<number>('clear_finished_jobs'),
   annotate: (id: string, annotation: Annotation) =>
     invoke<void>('annotate', { id, annotation }),
   play: (id: string) => invoke<void>('play', { id }),
   control: (control: Control) => invoke<void>('transport', { control }),
   player: () => invoke<Player>('player_state'),
+  audioDevices: () => invoke<AudioDevice[]>('audio_devices'),
   export: (ids: string[]) =>
     invoke<ExportResult | null>('export_files', { ids }),
   backupCatalog: () => invoke<string | null>('backup_catalog'),

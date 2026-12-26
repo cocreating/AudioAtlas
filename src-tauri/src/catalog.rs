@@ -19,7 +19,7 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
 pub struct Catalog {
     path: PathBuf,
 }
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Root {
     pub id: String,
@@ -27,6 +27,30 @@ pub struct Root {
     pub path: String,
     pub online: bool,
     pub count: i64,
+    pub exclusions: Vec<String>,
+    pub last_scan: Option<String>,
+    pub volume_uuid: Option<String>,
+}
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Job {
+    pub id: String,
+    pub kind: String,
+    pub root_id: Option<String>,
+    pub root_name: Option<String>,
+    pub status: String,
+    pub priority: i64,
+    pub attempts: i64,
+    pub max_attempts: i64,
+    pub indexed: i64,
+    pub errors: i64,
+    pub skipped: i64,
+    pub current: String,
+    pub error: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
 }
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -99,6 +123,8 @@ pub struct Library {
     pub matched: i64,
     pub next: Option<Cursor>,
     pub scanning: bool,
+    pub active_jobs: i64,
+    pub queue_paused: bool,
 }
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -142,7 +168,7 @@ impl Default for Annotation {
         }
     }
 }
-#[derive(Serialize, Clone, Default)]
+#[derive(Serialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanProgress {
     pub indexed: usize,
@@ -173,7 +199,7 @@ impl Catalog {
         let conn = catalog.connect()?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         let mut version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version > 2 {
+        if version > 3 {
             return Err("El catálogo pertenece a una versión más reciente".into());
         }
         if version == 0 {
@@ -190,7 +216,17 @@ impl Catalog {
                 include_str!("../migrations/002_phase1.sql")
             ))?;
             conn.pragma_update(None, "user_version", 2)?;
+            version = 2;
         }
+        if version == 2 {
+            conn.execute_batch(&format!(
+                "BEGIN IMMEDIATE;\n{}\nCOMMIT;",
+                include_str!("../migrations/003_jobs.sql")
+            ))?;
+            conn.pragma_update(None, "user_version", 3)?;
+        }
+        drop(conn);
+        catalog.recover_interrupted_jobs()?;
         Ok(catalog)
     }
     fn connect(&self) -> Result<Connection> {
@@ -279,6 +315,9 @@ impl Catalog {
             let mut destination = Connection::open(&current)?;
             destination.restore(MAIN_DB, &pending, None::<fn(rusqlite::backup::Progress)>)?;
             drop(destination);
+            validate_catalog_snapshot(&current)?;
+            // Upgrade restored v2 backups cleanly to the current schema.
+            Catalog::open(current.clone())?;
             validate_catalog_snapshot(&current)
         })();
         if let Err(error) = applied {
@@ -297,6 +336,89 @@ impl Catalog {
             [id],
             |r| r.get::<_, String>(0),
         )?))
+    }
+    fn load_root_exclusions(&self, id: &str) -> Result<Vec<String>> {
+        let raw: String =
+            self.connect()?
+                .query_row("SELECT exclusions FROM roots WHERE id=?1", [id], |r| {
+                    r.get(0)
+                })?;
+        Ok(serde_json::from_str(&raw).unwrap_or_default())
+    }
+    pub fn update_root_exclusions(&self, id: &str, exclusions: &[String]) -> Result<Vec<String>> {
+        let mut cleaned = Vec::new();
+        for pattern in exclusions {
+            let trimmed = pattern.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.len() > 200 {
+                return Err("Cada exclusión admite hasta 200 bytes".into());
+            }
+            if !cleaned
+                .iter()
+                .any(|x: &String| x.eq_ignore_ascii_case(trimmed))
+            {
+                cleaned.push(trimmed.to_string());
+            }
+        }
+        if cleaned.len() > 100 {
+            return Err("Se admiten hasta 100 exclusiones por fuente".into());
+        }
+        let conn = self.connect()?;
+        let count = conn.execute(
+            "UPDATE roots SET exclusions=?1 WHERE id=?2",
+            params![serde_json::to_string(&cleaned)?, id],
+        )?;
+        if count == 0 {
+            return Err("Fuente no encontrada".into());
+        }
+        Ok(cleaned)
+    }
+    /// Remove a source and its catalog entries without touching original audio files.
+    pub fn remove_root(&self, id: &str) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let running: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM jobs WHERE root_id=?1 AND status='running'",
+            [id],
+            |r| r.get(0),
+        )?;
+        if running > 0 {
+            return Err("Detén el escaneo de esta fuente antes de quitarla".into());
+        }
+        let exists: bool = tx
+            .query_row("SELECT 1 FROM roots WHERE id=?1", [id], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        if !exists {
+            return Err("Fuente no encontrada".into());
+        }
+        tx.execute(
+            "DELETE FROM search WHERE file_id IN (SELECT id FROM files WHERE root_id=?1)",
+            [id],
+        )?;
+        tx.execute(
+            "DELETE FROM annotations WHERE file_id IN (SELECT id FROM files WHERE root_id=?1)",
+            [id],
+        )?;
+        tx.execute(
+            "DELETE FROM collection_items WHERE file_id IN (SELECT id FROM files WHERE root_id=?1)",
+            [id],
+        )?;
+        tx.execute(
+            "DELETE FROM file_contents WHERE file_id IN (SELECT id FROM files WHERE root_id=?1)",
+            [id],
+        )?;
+        tx.execute("DELETE FROM files WHERE root_id=?1", [id])?;
+        tx.execute("DELETE FROM jobs WHERE root_id=?1", [id])?;
+        tx.execute("DELETE FROM roots WHERE id=?1", [id])?;
+        tx.execute(
+            "DELETE FROM contents WHERE hash NOT IN (SELECT hash FROM file_contents)",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
     pub fn resolve(&self, id: &str) -> Result<PathBuf> {
         let (root, relative): (String,String) = self.connect()?.query_row("SELECT r.path,f.relative_path FROM files f JOIN roots r ON r.id=f.root_id WHERE f.id=?1", [id], |r| Ok((r.get(0)?,r.get(1)?)))?;
@@ -317,12 +439,24 @@ impl Catalog {
         if !root.is_dir() {
             return Err("Fuente desconectada; el catálogo y las etiquetas se conservan".into());
         }
+        let exclusions = self.load_root_exclusions(root_id)?;
         let mut report = ScanProgress::default();
         let mut conn = self.connect()?;
         for entry in WalkDir::new(&root)
             .follow_links(false)
             .into_iter()
-            .filter_entry(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .filter_entry(|e| {
+                if e.depth() == 0 {
+                    return true;
+                }
+                if e.file_name().to_string_lossy().starts_with('.') {
+                    return false;
+                }
+                match e.path().strip_prefix(&root) {
+                    Ok(rel) => !is_excluded(rel, &exclusions),
+                    Err(_) => false,
+                }
+            })
         {
             if cancel.load(Ordering::Relaxed) {
                 report.canceled = true;
@@ -461,7 +595,30 @@ impl Catalog {
     }
     pub fn query(&self, query: Query) -> Result<Library> {
         let conn = self.connect()?;
-        let roots = conn.prepare("SELECT r.id,r.name,r.path,COUNT(f.id) FROM roots r LEFT JOIN files f ON f.root_id=r.id GROUP BY r.id ORDER BY r.name")?.query_map([], |r| { let path: String = r.get(2)?; Ok(Root {id:r.get(0)?,name:r.get(1)?,online:Path::new(&path).is_dir(),path,count:r.get(3)?}) })?.collect::<std::result::Result<Vec<_>,_>>()?;
+        let roots = conn
+            .prepare("SELECT r.id,r.name,r.path,COUNT(f.id),r.exclusions,r.last_scan,r.volume_uuid FROM roots r LEFT JOIN files f ON f.root_id=r.id GROUP BY r.id ORDER BY r.name")?
+            .query_map([], |r| {
+                let path: String = r.get(2)?;
+                let exclusions_raw: String = r.get(4)?;
+                Ok(Root {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    online: Path::new(&path).is_dir(),
+                    path,
+                    count: r.get(3)?,
+                    exclusions: serde_json::from_str(&exclusions_raw).unwrap_or_default(),
+                    last_scan: r.get(5)?,
+                    volume_uuid: r.get(6)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let active_jobs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running','paused','interrupted')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
         let collections = self.list_collections_with_conn(&conn)?;
         let smart_queries = self.list_smart_queries_with_conn(&conn)?;
         let total = conn.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))?;
@@ -576,6 +733,8 @@ impl Catalog {
             matched,
             next,
             scanning: false,
+            active_jobs,
+            queue_paused: false,
         })
     }
     pub fn annotate(&self, id: &str, mut annotation: Annotation) -> Result<()> {
@@ -813,6 +972,196 @@ impl Catalog {
             return Err("Filtro guardado no encontrado".into());
         }
         Ok(())
+    }
+    /// Any job left in `running` when the catalog opens did not finish cleanly.
+    pub fn recover_interrupted_jobs(&self) -> Result<usize> {
+        let conn = self.connect()?;
+        let count = conn.execute(
+            "UPDATE jobs SET status='interrupted', error='Interrumpido al cerrar la aplicación; reanuda para continuar', updated_at=CURRENT_TIMESTAMP WHERE status='running'",
+            [],
+        )?;
+        Ok(count)
+    }
+    pub fn enqueue_scan_job(&self, root_id: &str) -> Result<Job> {
+        let conn = self.connect()?;
+        let exists: bool = conn
+            .query_row("SELECT 1 FROM roots WHERE id=?1", [root_id], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        if !exists {
+            return Err("Fuente no encontrada".into());
+        }
+        if let Some(id) = conn
+            .query_row(
+                "SELECT id FROM jobs WHERE root_id=?1 AND kind='scan' AND status IN ('queued','running') LIMIT 1",
+                [root_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            return self
+                .get_job_with_conn(&conn, &id)?
+                .ok_or_else(|| "Trabajo no encontrado".into());
+        }
+        let id = Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO jobs (id, kind, root_id, status, priority, max_attempts) VALUES (?1, 'scan', ?2, 'queued', 0, 3)",
+            params![id, root_id],
+        )?;
+        self.get_job_with_conn(&conn, &id)?
+            .ok_or_else(|| "Trabajo no encontrado".into())
+    }
+    pub fn has_queued_job(&self) -> Result<bool> {
+        let conn = self.connect()?;
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM jobs WHERE status='queued' LIMIT 1",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+    pub fn claim_next_job(&self) -> Result<Option<Job>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let next_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM jobs WHERE status='queued' ORDER BY priority DESC, created_at ASC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(id) = next_id else {
+            return Ok(None);
+        };
+        tx.execute(
+            "UPDATE jobs SET status='running', attempts=attempts+1, error=NULL, started_at=COALESCE(started_at, CURRENT_TIMESTAMP), updated_at=CURRENT_TIMESTAMP WHERE id=?1",
+            [&id],
+        )?;
+        let job = self.get_job_with_conn(&tx, &id)?;
+        tx.commit()?;
+        Ok(job)
+    }
+    pub fn update_job_progress(&self, job_id: &str, progress: &ScanProgress) -> Result<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "UPDATE jobs SET indexed=?1, errors=?2, skipped=?3, current=?4, updated_at=CURRENT_TIMESTAMP WHERE id=?5",
+            params![
+                progress.indexed as i64,
+                progress.errors as i64,
+                progress.skipped as i64,
+                progress.current,
+                job_id
+            ],
+        )?;
+        Ok(())
+    }
+    pub fn requeue_job_after_error(&self, job_id: &str, error: &str) -> Result<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "UPDATE jobs SET status='queued', error=?1, updated_at=CURRENT_TIMESTAMP WHERE id=?2",
+            params![error, job_id],
+        )?;
+        Ok(())
+    }
+    pub fn finish_job(
+        &self,
+        job_id: &str,
+        status: &str,
+        progress: Option<&ScanProgress>,
+        error: Option<&str>,
+    ) -> Result<()> {
+        if !matches!(
+            status,
+            "completed" | "canceled" | "failed" | "paused" | "interrupted"
+        ) {
+            return Err("Estado de trabajo no válido".into());
+        }
+        let finished_at = matches!(status, "completed" | "canceled" | "failed");
+        let conn = self.connect()?;
+        if let Some(p) = progress {
+            conn.execute(
+                "UPDATE jobs SET status=?1, indexed=?2, errors=?3, skipped=?4, current=?5, error=?6, updated_at=CURRENT_TIMESTAMP, finished_at=CASE WHEN ?7 THEN CURRENT_TIMESTAMP ELSE NULL END WHERE id=?8",
+                params![
+                    status,
+                    p.indexed as i64,
+                    p.errors as i64,
+                    p.skipped as i64,
+                    p.current,
+                    error,
+                    finished_at,
+                    job_id
+                ],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE jobs SET status=?1, error=?2, updated_at=CURRENT_TIMESTAMP, finished_at=CASE WHEN ?3 THEN CURRENT_TIMESTAMP ELSE NULL END WHERE id=?4",
+                params![status, error, finished_at, job_id],
+            )?;
+        }
+        Ok(())
+    }
+    pub fn resume_paused_jobs(&self) -> Result<usize> {
+        let conn = self.connect()?;
+        let count = conn.execute(
+            "UPDATE jobs SET status='queued', error=NULL, updated_at=CURRENT_TIMESTAMP WHERE status='paused'",
+            [],
+        )?;
+        Ok(count)
+    }
+    pub fn retry_job(&self, job_id: &str) -> Result<Job> {
+        let conn = self.connect()?;
+        let count = conn.execute(
+            "UPDATE jobs SET status='queued', attempts=0, error=NULL, finished_at=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?1 AND status IN ('failed','canceled','interrupted','paused')",
+            [job_id],
+        )?;
+        if count == 0 {
+            return Err("Este trabajo no se puede reintentar en su estado actual".into());
+        }
+        self.get_job_with_conn(&conn, job_id)?
+            .ok_or_else(|| "Trabajo no encontrado".into())
+    }
+    pub fn cancel_job(&self, job_id: &str) -> Result<()> {
+        let conn = self.connect()?;
+        let count = conn.execute(
+            "UPDATE jobs SET status='canceled', finished_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP WHERE id=?1 AND status IN ('queued','paused','interrupted')",
+            [job_id],
+        )?;
+        if count == 0 {
+            return Err("No se pudo cancelar el trabajo en su estado actual".into());
+        }
+        Ok(())
+    }
+    pub fn clear_finished_jobs(&self) -> Result<usize> {
+        let conn = self.connect()?;
+        let count = conn.execute(
+            "DELETE FROM jobs WHERE status IN ('completed','canceled','failed')",
+            [],
+        )?;
+        Ok(count)
+    }
+    fn get_job_with_conn(&self, conn: &Connection, id: &str) -> Result<Option<Job>> {
+        conn.query_row(
+            "SELECT j.id, j.kind, j.root_id, r.name, j.status, j.priority, j.attempts, j.max_attempts, j.indexed, j.errors, j.skipped, j.current, j.error, j.created_at, j.updated_at, j.started_at, j.finished_at \
+             FROM jobs j LEFT JOIN roots r ON r.id = j.root_id WHERE j.id=?1",
+            [id],
+            map_job_row,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+    pub fn list_jobs(&self) -> Result<Vec<Job>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT j.id, j.kind, j.root_id, r.name, j.status, j.priority, j.attempts, j.max_attempts, j.indexed, j.errors, j.skipped, j.current, j.error, j.created_at, j.updated_at, j.started_at, j.finished_at \
+             FROM jobs j LEFT JOIN roots r ON r.id = j.root_id \
+             ORDER BY CASE j.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'paused' THEN 2 WHEN 'interrupted' THEN 3 WHEN 'failed' THEN 4 ELSE 5 END, j.priority DESC, j.created_at DESC \
+             LIMIT 100",
+        )?;
+        let rows = stmt.query_map([], map_job_row)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
     }
     pub fn index_duplicates(&self) -> Result<usize> {
         let mut conn = self.connect()?;
@@ -1053,12 +1402,95 @@ fn refresh_search(conn: &Connection, id: &str) -> Result<()> {
     conn.execute("INSERT INTO search(file_id,name,path,tags,notes) SELECT f.id,f.name,f.relative_path,a.tags,a.notes FROM files f JOIN annotations a ON a.file_id=f.id WHERE f.id=?1",[id])?;
     Ok(())
 }
+fn map_job_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
+    Ok(Job {
+        id: r.get(0)?,
+        kind: r.get(1)?,
+        root_id: r.get(2)?,
+        root_name: r.get(3)?,
+        status: r.get(4)?,
+        priority: r.get(5)?,
+        attempts: r.get(6)?,
+        max_attempts: r.get(7)?,
+        indexed: r.get(8)?,
+        errors: r.get(9)?,
+        skipped: r.get(10)?,
+        current: r.get(11)?,
+        error: r.get(12)?,
+        created_at: r.get(13)?,
+        updated_at: r.get(14)?,
+        started_at: r.get(15)?,
+        finished_at: r.get(16)?,
+    })
+}
+fn is_excluded(relative: &Path, patterns: &[String]) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    let rel_str = relative.to_string_lossy().replace('\\', "/");
+    let file_name = relative
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    patterns.iter().any(|raw| {
+        let pattern = raw.trim().replace('\\', "/");
+        if pattern.is_empty() {
+            return false;
+        }
+        if pattern.contains('/') {
+            let trimmed = pattern.trim_matches('/');
+            glob_match(trimmed, &rel_str)
+                || rel_str
+                    .to_lowercase()
+                    .starts_with(&format!("{}/", trimmed.to_lowercase()))
+        } else {
+            glob_match(&pattern, &file_name)
+                || relative
+                    .components()
+                    .any(|c| glob_match(&pattern, &c.as_os_str().to_string_lossy()))
+        }
+    })
+}
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let t: Vec<char> = text.to_lowercase().chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut match_ti) = (None::<usize>, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            match_ti = ti;
+            pi += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            match_ti += 1;
+            ti = match_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
 fn validate_catalog_snapshot(path: &Path) -> Result<()> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let integrity: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let required_tables = match version {
+        2 => 9,
+        3 => 10,
+        _ => return Err("El archivo no es un respaldo válido del catálogo actual".into()),
+    };
     let tables: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type IN ('table','view') AND name IN ('roots','files','annotations','collections','collection_items','smart_queries','contents','file_contents','search')",
+        match version {
+            2 => "SELECT COUNT(*) FROM sqlite_master WHERE type IN ('table','view') AND name IN ('roots','files','annotations','collections','collection_items','smart_queries','contents','file_contents','search')",
+            _ => "SELECT COUNT(*) FROM sqlite_master WHERE type IN ('table','view') AND name IN ('roots','files','annotations','collections','collection_items','smart_queries','contents','file_contents','search','jobs')",
+        },
         [],
         |r| r.get(0),
     )?;
@@ -1066,7 +1498,7 @@ fn validate_catalog_snapshot(path: &Path) -> Result<()> {
         conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
             r.get(0)
         })?;
-    if integrity != "ok" || version != 2 || tables != 9 || broken_references != 0 {
+    if integrity != "ok" || tables != required_tables || broken_references != 0 {
         return Err("El archivo no es un respaldo válido del catálogo actual".into());
     }
     Ok(())
@@ -1311,14 +1743,14 @@ mod tests {
             .unwrap();
         }
 
-        // 2. Abre con Catalog::open, aplicando migración 002
+        // 2. Abre con Catalog::open, aplicando migraciones 002 y 003
         let catalog = Catalog::open(db.clone()).unwrap();
         {
             let conn = catalog.connect().unwrap();
             let v: i64 = conn
                 .pragma_query_value(None, "user_version", |r| r.get(0))
                 .unwrap();
-            assert_eq!(v, 2);
+            assert_eq!(v, 3);
         }
 
         // 3. Verifica valores por defecto en registros migrados
@@ -1644,5 +2076,157 @@ mod tests {
         assert!(Catalog::apply_pending_restore(&other_dir).is_err());
         assert_eq!(changed.list_collections().unwrap()[0].name, "Ideas");
         assert_eq!(hash_file(&source).unwrap(), original_hash);
+    }
+
+    #[test]
+    fn root_exclusions_filter_dirs_and_files_and_remove_root_preserves_originals() {
+        let temp = tempfile::tempdir().unwrap();
+        let root_a = temp.path().join("pack_a");
+        let root_b = temp.path().join("pack_b");
+        fs::create_dir_all(root_a.join("Backups")).unwrap();
+        fs::create_dir_all(root_a.join("temp")).unwrap();
+        fs::create_dir(&root_b).unwrap();
+
+        let keep = root_a.join("kick.wav");
+        let excluded_dir_file = root_a.join("Backups").join("old.wav");
+        let excluded_glob_file = root_a.join("scratch.tmp.wav");
+        let excluded_rel_file = root_a.join("temp").join("render.wav");
+        let b_file = root_b.join("pad.wav");
+        wav(&keep);
+        wav(&excluded_dir_file);
+        wav(&excluded_glob_file);
+        wav(&excluded_rel_file);
+        wav(&b_file);
+        let keep_hash = hash_file(&keep).unwrap();
+
+        let catalog = Catalog::open(temp.path().join("catalog.sqlite")).unwrap();
+        let id_a = catalog.add_root(&root_a).unwrap();
+        let id_b = catalog.add_root(&root_b).unwrap();
+
+        let saved = catalog
+            .update_root_exclusions(
+                &id_a,
+                &[
+                    "  Backups  ".into(),
+                    "*.tmp.wav".into(),
+                    "temp/*".into(),
+                    "backups".into(),
+                    "".into(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(saved, vec!["Backups", "*.tmp.wav", "temp/*"]);
+
+        catalog
+            .scan(&id_a, &AtomicBool::new(false), |_| {})
+            .unwrap();
+        catalog
+            .scan(&id_b, &AtomicBool::new(false), |_| {})
+            .unwrap();
+
+        let lib = catalog.query(Query::default()).unwrap();
+        let names: Vec<_> = lib.files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["kick.wav", "pad.wav"]);
+        assert_eq!(
+            lib.roots.iter().find(|r| r.id == id_a).unwrap().exclusions,
+            vec!["Backups", "*.tmp.wav", "temp/*"]
+        );
+
+        let col = catalog.create_collection("Set", None).unwrap();
+        let kick_id = lib
+            .files
+            .iter()
+            .find(|f| f.name == "kick.wav")
+            .unwrap()
+            .id
+            .clone();
+        catalog
+            .add_to_collection(&col.id, std::slice::from_ref(&kick_id))
+            .unwrap();
+
+        // Removing a root with a running job must be rejected.
+        let job = catalog.enqueue_scan_job(&id_a).unwrap();
+        let claimed = catalog.claim_next_job().unwrap().unwrap();
+        assert_eq!(claimed.id, job.id);
+        assert!(catalog.remove_root(&id_a).is_err());
+        catalog.finish_job(&job.id, "canceled", None, None).unwrap();
+
+        // Removing root_a removes only its catalog records and never deletes originals.
+        catalog.remove_root(&id_a).unwrap();
+        assert_eq!(hash_file(&keep).unwrap(), keep_hash);
+        assert!(excluded_dir_file.is_file());
+        let after = catalog.query(Query::default()).unwrap();
+        assert_eq!(after.roots.len(), 1);
+        assert_eq!(after.roots[0].id, id_b);
+        assert_eq!(after.total, 1);
+        assert_eq!(after.collections[0].count, 0);
+    }
+
+    #[test]
+    fn persistent_jobs_dedup_recover_retry_and_cancel() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("lib");
+        fs::create_dir(&root).unwrap();
+        wav(&root.join("one.wav"));
+        let db = temp.path().join("catalog.sqlite");
+        let catalog = Catalog::open(db.clone()).unwrap();
+        let root_id = catalog.add_root(&root).unwrap();
+
+        let first = catalog.enqueue_scan_job(&root_id).unwrap();
+        let dup = catalog.enqueue_scan_job(&root_id).unwrap();
+        assert_eq!(first.id, dup.id);
+        assert_eq!(catalog.query(Query::default()).unwrap().active_jobs, 1);
+
+        let running = catalog.claim_next_job().unwrap().unwrap();
+        assert_eq!(running.status, "running");
+        assert_eq!(running.attempts, 1);
+
+        // Simulate unexpected close while job is `running`: reopen must mark it `interrupted`.
+        drop(catalog);
+        let reopened = Catalog::open(db).unwrap();
+        let jobs = reopened.list_jobs().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].status, "interrupted");
+        assert!(jobs[0].finished_at.is_none());
+
+        let retried = reopened.retry_job(&jobs[0].id).unwrap();
+        assert_eq!(retried.status, "queued");
+        assert_eq!(retried.attempts, 0);
+
+        reopened.cancel_job(&retried.id).unwrap();
+        let canceled = reopened.list_jobs().unwrap();
+        assert_eq!(canceled[0].status, "canceled");
+        assert!(canceled[0].finished_at.is_some());
+        assert_eq!(reopened.query(Query::default()).unwrap().active_jobs, 0);
+    }
+
+    #[test]
+    fn restore_accepts_legacy_v2_backup_and_migrates_to_v3() {
+        let temp = tempfile::tempdir().unwrap();
+        let v2_path = temp.path().join("legacy-v2.sqlite");
+        {
+            let conn = Connection::open(&v2_path).unwrap();
+            conn.execute_batch(include_str!("../migrations/001_catalog.sql"))
+                .unwrap();
+            conn.execute_batch(include_str!("../migrations/002_phase1.sql"))
+                .unwrap();
+            conn.execute(
+                "INSERT INTO collections (id, name) VALUES ('c1', 'Legado')",
+                [],
+            )
+            .unwrap();
+        }
+        let app_dir = temp.path().join("app");
+        fs::create_dir(&app_dir).unwrap();
+        Catalog::stage_restore(&v2_path, &app_dir).unwrap();
+        Catalog::apply_pending_restore(&app_dir).unwrap();
+        let restored = Catalog::open(app_dir.join("catalog.sqlite")).unwrap();
+        assert_eq!(restored.list_collections().unwrap()[0].name, "Legado");
+        let version: i64 = restored
+            .connect()
+            .unwrap()
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 3);
     }
 }

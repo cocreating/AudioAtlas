@@ -1,12 +1,12 @@
 # Audio Atlas
 
-Biblioteca de audio local para macOS. Incremento 05 ejecutable de la [propuesta](.agents/docs/Audio-Atlas-propuesta-y-prompt-tecnico.md), no fase 1 completa.
+Biblioteca de audio local para macOS. Incremento 06 ejecutable de la [propuesta](.agents/docs/Audio-Atlas-propuesta-y-prompt-tecnico.md), no fase 1 completa.
 
 Para retomar el desarrollo, empieza por el [contexto y avance en `.agents/docs`](.agents/docs/README.md).
 
 ## Desarrollo
 
-Probado en macOS 26.6.2, Apple Silicon arm64, Node 25.6.0, npm 11.8.0 y Rust 1.95. Requiere Command Line Tools de Xcode. La versión mínima configurada es macOS 13; aún no se ha probado en esa versión, Intel ni Windows.
+Probado en macOS 26.7.3, Apple Silicon arm64, Node 26.12.1, npm 11.20.0 y Rust 1.95. Requiere Command Line Tools de Xcode. La versión mínima configurada es macOS 13; aún no se ha probado en esa versión, Intel ni Windows.
 
 ```sh
 npm ci
@@ -37,7 +37,11 @@ La aplicación de desarrollo queda en `src-tauri/target/debug/bundle/macos/Audio
 
 Puedes organizar archivos en **Colecciones**, guardar búsquedas y asignarles una valoración. La vista **Duplicados** agrupa copias con el mismo SHA-256 y permite localizar cada archivo en Finder; no elimina originales. El reescaneo invalida hashes de archivos modificados o desaparecidos. **Reanalizar** también descarta asociaciones obsoletas; si cambió el audio, reescanea la fuente para catalogar su nueva versión antes de calcular el nuevo hash.
 
-En la parte inferior de la barra lateral, **Respaldar catálogo** crea una copia consistente de SQLite en la carpeta elegida, incluso con WAL activo. **Restaurar catálogo…** prepara un respaldo válido para aplicarlo al cerrar y volver a abrir la aplicación; antes del cambio se guarda una copia de recuperación del catálogo anterior en el directorio de datos. El respaldo contiene organización y rutas, pero no los archivos de audio.
+Al seleccionar una fuente, el botón **Gestionar fuente y exclusiones** permite configurar patrones glob (`Backups`, `Ableton Project Info`, `*.tmp`, `temp/*`) y quitar la fuente del catálogo sin borrar los archivos de audio en disco. La vista **Cola** muestra los trabajos de escaneo persistidos en SQLite, con pausa, reanudación, cancelación, reintentos y recuperación automática como `interrupted` si la app se cierra a mitad de un escaneo.
+
+En la parte inferior de la barra lateral, **Respaldar catálogo** crea una copia consistente de SQLite en la carpeta elegida, incluso con WAL activo. **Restaurar catálogo…** prepara un respaldo válido (v2 o v3) para aplicarlo al cerrar y volver a abrir la aplicación; antes del cambio se guarda una copia de recuperación del catálogo anterior en el directorio de datos. El respaldo contiene organización y rutas, pero no los archivos de audio.
+
+En el reproductor inferior puedes seleccionar el dispositivo de salida de audio del sistema. El motor aplica fades lineales cortos de 5 ms al iniciar, reanudar, hacer seek, pausar o detener para reducir clics.
 
 Atajos: **Cmd+F** busca; **Espacio** reproduce/pausa cuando el foco no está en un control; flechas arriba/abajo seleccionan cuando el foco está fuera de los controles. No se capturan letras ni espacio durante la edición.
 
@@ -47,6 +51,6 @@ El catálogo está en `~/Library/Application Support/studio.audioatlas.desktop/c
 
 Se prueban WAV reales generados localmente y un corpus propio convertido a WAV, AIFF, FLAC, MP3, M4A, AAC y OGG. Las siete muestras superaron generación de onda, apertura, seek e inicio de loop; esto no cubre todas las variantes ni garantiza precisión de loop en formatos comprimidos. Symphonia detecta el contenido y obtiene el códec; WAV, AIFF, FLAC, MP3, AAC, M4A y OGG son candidatos por extensión y dependen de los códecs admitidos. La columna **Formato** refleja la extensión; el inspector muestra además el códec detectado. La validación completa de cada combinación de contenedor y códec está pendiente. No se analiza BPM ni tonalidad.
 
-El motor provisional Rodio/Symphonia decodifica en un hilo dedicado y alimenta la salida mediante un búfer fijo, sin enviar PCM al frontend. Se limita a mono/estéreo; el audio multicanal se rechaza hasta definir el downmix. Usa la salida predeterminada del sistema. La forma de onda se calcula por bloques bajo demanda y se guarda en una caché regenerable por SHA-256, limitada a 128 entradas. El loop A/B mantiene memoria acotada. Fades, cambio de dispositivo y recuperación de desconexiones siguen pendientes. La cancelación del escaneo se comprueba entre archivos, no interrumpe una llamada al decoder.
+El motor provisional Rodio/Symphonia decodifica en un hilo dedicado y alimenta la salida mediante un búfer fijo, sin enviar PCM al frontend. Se limita a mono/estéreo; el audio multicanal se rechaza hasta definir el downmix. Permite elegir dispositivo de salida vía `rodio::cpal` y aplica fades lineales de 5 ms al iniciar, pausar, reanudar, hacer seek o detener. La forma de onda se calcula por bloques bajo demanda y se guarda en una caché regenerable por SHA-256, limitada a 128 entradas. El loop A/B mantiene memoria acotada. La validación audible de los fades, la recuperación en vivo ante desconexión de hardware y el arrastre nativo a Live siguen pendientes. La cancelación del escaneo se comprueba entre archivos, no interrumpe una llamada al decoder.
 
 Consulta [estado y validación](docs/STATUS.md), [arquitectura](docs/ARCHITECTURE.md) y [dependencias y licencias](docs/DEPENDENCIES.md).

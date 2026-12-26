@@ -1434,3 +1434,143 @@ main {
   padding-left: 8px;
   margin-top: 4px;
 }
+
+/* Gestión de fuentes y exclusiones */
+.source-manage-panel {
+  margin: 0 26px 14px;
+  padding: 12px 14px;
+  background: #1a1f18;
+  border: 1px solid #354030;
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.source-manage-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+}
+.source-manage-path {
+  display: block;
+  font-size: 0.72rem;
+  font-family: monospace;
+  color: #93a188;
+}
+.source-manage-meta {
+  font-size: 0.72rem;
+  color: #a5b498;
+}
+.source-manage-panel label {
+  font-size: 0.72rem;
+  color: #a3b196;
+}
+.source-manage-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Cola persistente de trabajos */
+.jobs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 26px 18px;
+}
+.job-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  background: #191d17;
+  border: 1px solid #2e372a;
+  border-radius: 8px;
+}
+.job-main {
+  min-width: 0;
+  flex: 1;
+}
+.job-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.job-status {
+  font-size: 0.68rem;
+  padding: 1px 7px;
+  border-radius: 4px;
+  border: 1px solid #404a3a;
+  color: #c2d1b6;
+  background: #232920;
+}
+.job-status-running {
+  color: #d6edb3;
+  border-color: #5b7540;
+  background: #25341b;
+}
+.job-status-completed {
+  color: #b7d79d;
+  border-color: #466033;
+}
+.job-status-paused,
+.job-status-interrupted {
+  color: #f0d787;
+  border-color: #6b5b2a;
+  background: #2e2816;
+}
+.job-status-failed {
+  color: #f4a4a4;
+  border-color: #713838;
+  background: #301c1c;
+}
+.job-meta {
+  font-size: 0.74rem;
+  color: #9ba890;
+  margin-top: 4px;
+}
+.job-detail {
+  font-size: 0.72rem;
+  font-family: monospace;
+  color: #84927a;
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.job-error {
+  font-size: 0.74rem;
+  color: #eb9d9d;
+  margin-top: 4px;
+}
+.job-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.device-select {
+  max-width: 160px;
+  min-height: 28px;
+  font-size: 0.72rem;
+  padding: 0 22px 0 8px;
+}
+@media (min-width: 60em) {
+  .player {
+    grid-template-columns: 0.9fr 1fr 1fr;
+  }
+}
+@media (min-width: 78em) {
+  .source-manage-panel {
+    margin-left: 32px;
+    margin-right: 32px;
+  }
+  .jobs-list {
+    padding-left: 32px;
+    padding-right: 32px;
+  }
+}
