@@ -6,15 +6,15 @@ Actualizado: 27 de diciembre de 2026.
 
 Audio Atlas es una aplicación de escritorio local para catalogar, buscar, escuchar, etiquetar y reunir audios para composición y trabajo con Ableton Live. Indexa archivos donde están y guarda organización virtual en su catálogo. No mueve ni modifica originales.
 
-La implementación actual es el incremento 07: vertical ejecutable con waveform, loop A/B, fades cortos de 5 ms, downmix multicanal (3–16 ch → estéreo), selector de salida de audio, colecciones, consultas guardadas, valoraciones, bandeja de sesión persistente, exportación con verificación de espacio libre/progreso/cancelación, arrastre nativo macOS por IDs autorizados (`drag 2.1.0`), duplicados exactos reconciliados, respaldo/restauración (v2–v4), gestión de fuentes/exclusiones/`volume_uuid`, cola persistente de escaneo y benchmark aislado de 100.000 registros (`bench_phase1`). La fase 1 completa todavía requiere validación manual interactiva (soltar arrastre en Ableton Live 12 Suite, escucha humana y revisión en equipo limpio). No ampliar a análisis musical, IA, similitud, Link ni automatización del DAW antes de cerrar esa validación.
+La implementación actual es el incremento 07 (validado localmente por el usuario): vertical ejecutable con waveform, loop A/B, fades cortos de 5 ms, downmix multicanal (3–16 ch → estéreo), selector de salida de audio, colecciones, consultas guardadas, valoraciones, bandeja de sesión persistente, exportación con verificación de espacio libre/progreso/cancelación, arrastre nativo macOS por IDs autorizados (`drag 2.1.0`), duplicados exactos reconciliados, respaldo/restauración (v2–v4), gestión de fuentes/exclusiones/`volume_uuid`, cola persistente de escaneo y benchmark aislado de 100.000 registros (`bench_phase1`). Para cerrar distribución de Fase 1 restan watcher de archivos, estrategia FFmpeg/ffprobe, SBOM/licencias, firma/notarización y validación en Mac limpio.
 
 ## Preferencias y decisiones vigentes
 
 - Tauri 2 y Rust; SvelteKit 2 + Svelte 5 + TypeScript con adapter-static y SPA sin SSR.
 - La propuesta del proyecto elige Svelte para esta interfaz. No introducir React ni frameworks CSS. Estilos propios en CSS nativo.
-- macOS Apple Silicon como primer objetivo. Se compiló en macOS 26.6.2 arm64. macOS 13 es sólo el mínimo configurado; no se ha validado allí ni en Intel/Windows.
-- SQLite bundled con WAL, FTS5 y migración inicial transaccional. El catálogo reside en el directorio de datos de la aplicación.
-- Preescucha provisional: Rodio 0.21.1 y Symphonia 0.5.5, fijados mediante Cargo.lock. Lectura streaming en worker mediante FIFO fijo ringbuf 0.4.8 de 16.384 frames; el frontend recibe estado y picos de waveform, no PCM. Sólo mono/estéreo y salida predeterminada.
+- macOS Apple Silicon como primer objetivo. Se compiló y probó en macOS 26.7.3 arm64. macOS 13 es sólo el mínimo configurado; no se ha validado allí ni en Intel/Windows.
+- SQLite bundled con WAL, FTS5 y migraciones secuenciales transaccionales (v1–v4). El catálogo reside en el directorio de datos de la aplicación.
+- Preescucha provisional: Rodio 0.21.1 y Symphonia 0.5.5, fijados mediante Cargo.lock. Lectura streaming en worker mediante FIFO fijo ringbuf 0.4.8 de 16.384 frames; el frontend recibe estado y picos de waveform, no PCM. Admite de 1 a 16 canales (con downmix determinista a estéreo a partir de 3 canales), fades lineales de 5 ms y selección de salida vía `rodio::cpal`.
 - FFmpeg/ffprobe empaquetados siguen pendientes. El decoder Rust permite probar la vertical; no supone que se haya cerrado o sustituido el requisito de distribución de la propuesta.
 - Sin cuenta, servicios cloud, telemetría ni contenido web remoto. Vite sólo sirve durante el desarrollo; la aplicación empaquetada no levanta un servidor HTTP.
 

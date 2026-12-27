@@ -4,13 +4,13 @@ Actualizado: 27 de diciembre de 2026.
 
 ## Incremento 07 · arrastre nativo macOS, bandeja persistente, exportación reforzada, downmix multicanal, `volume_uuid` y benchmark 100k
 
-- Arrastre nativo hacia macOS (`drag = "=2.1.0"`, `DragMode::Copy`, icono PNG embebido): comando Rust `drag_files` que sólo acepta IDs del catálogo (1..=100), valida y deduplica rutas canónicas dentro de raíces autorizadas (`resolve_drag_paths`) e inicia `NSDraggingSession` en el hilo principal de AppKit. Conectado en UI Svelte 5 desde filas listas, botón **Arrastrar** del inspector y **Arrastrar lote** en la barra de sesión. La prueba interactiva soltando con el ratón dentro de Ableton Live 12 Suite queda lista para validación manual del usuario.
+- Arrastre nativo hacia macOS (`drag = "=2.1.0"`, `DragMode::Copy`, icono PNG embebido): comando Rust `drag_files` que sólo acepta IDs del catálogo (1..=100), valida y deduplica rutas canónicas dentro de raíces autorizadas (`resolve_drag_paths`) e inicia `NSDraggingSession` en el hilo principal de AppKit. Conectado en UI Svelte 5 desde filas listas, botón **Arrastrar** del inspector y **Arrastrar lote** en la barra de sesión.
 - Migración `004_tray.sql` (`user_version = 4`): tabla `tray_items` persistente entre cierres y respaldos, con cascada al retirar fuentes y retrocompatibilidad completa al restaurar respaldos v2 y v3.
 - Exportación reforzada: comprobación previa de espacio libre en el volumen destino (`libc::statvfs`, tamaño del lote + 16 MiB de margen), emisión de progreso (`export-progress`) y cancelación cooperativa (`cancel_export`) entre bloques de 64 KiB (eliminando la carpeta si no se completó ningún archivo o conservando copias verificadas junto a `export-canceled.json`).
 - Identidad de volumen `volume_uuid` en macOS: consulta directa vía `libc::statfs` + `getattrlist` (`ATTR_VOL_UUID`, sin shell ni subprocesos). Rellena automáticamente raíces migradas y bloquea que un volumen distinto montado en la misma ruta marque registros como `missing`.
 - Preescucha multicanal (`audio_stream.rs`): downmix determinista sin clipping de 3..=16 canales a estéreo (3.0 LRC, 4.0 quad, 5.1 SMPTE sin LFE y reparto par/impar promediado), manteniendo intactos 1 ch y 2 ch y sin modificar archivos originales.
 - Benchmark aislado (`src-tauri/examples/bench_phase1.rs`, `--release` en arm64): siembra 100.000 registros + FTS5 + colección en `0,96 s`; 200 consultas calientes combinadas dan `p50 = 69,11 ms`, `p95 = 88,42 ms`, `max = 89,00 ms` (`< 200 ms`); 30 aperturas `BufferedAudio::open` sobre WAV estéreo real de 180 s (`31,75 MB`) dan `p50 = 0,05 ms`, `p95 = 0,06 ms`, `max = 0,07 ms` (`< 300 ms`).
-- Validación: `npm run check` (0/0), `cargo clippy --all-targets -- -D warnings` (0 advertencias), 22 pruebas unitarias Rust satisfactorias, `verify_vertical --audio` correcto y bundle macOS debug compilado (`41,80 MiB`).
+- Validación: `npm run check` (0/0), `cargo clippy --all-targets -- -D warnings` (0 advertencias), 22 pruebas unitarias Rust satisfactorias, `verify_vertical --audio` correcto, bundle macOS debug compilado (`41,80 MiB`) y sesión interactiva local probada y confirmada por el usuario sin incidencias.
 
 ## Incremento 06 · gestión de fuentes, cola persistente, fades y selección de salida (histórico)
 
@@ -131,7 +131,7 @@ La última compilación incluye el ajuste para mantener bandeja y reproductor vi
 
 - El escaneo no tiene watcher automático del sistema de archivos ni timeout dentro de una lectura bloqueada del decoder.
 - Hay paginación acotada por cursor (100 filas), no tabla virtualizada ni cancelación real de consultas SQL en curso.
-- Faltan validación manual interactiva del arrastre dentro de Ableton Live 12 Suite, escucha humana de fades/downmix, prueba en hardware real de desconexión de salida y regiones persistentes.
+- Quedan pendientes prueba en hardware real ante desconexión abrupta de salida, regiones persistentes en SQLite y prueba en un Mac limpio sin herramientas de desarrollo.
 - La distribución empaquetada de FFmpeg/ffprobe, el inventario transitivo de licencias (SBOM) y la firma/notarización macOS siguen pendientes.
 
 ## Próximo trabajo recomendado

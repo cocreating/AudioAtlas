@@ -1,6 +1,6 @@
 # Audio Atlas
 
-Biblioteca de audio local para macOS. Incremento 07 ejecutable de la [propuesta](.agents/docs/Audio-Atlas-propuesta-y-prompt-tecnico.md), pendiente de validación manual interactiva (arrastre en Ableton Live, escucha humana y QA visual).
+Biblioteca de audio local para macOS. Incremento 07 ejecutable de la [propuesta](.agents/docs/Audio-Atlas-propuesta-y-prompt-tecnico.md) probado en local; pendientes para cierre de distribución: watcher automático de archivos, estrategia FFmpeg/ffprobe, SBOM de licencias y firma/notarización macOS.
 
 Para retomar el desarrollo, empieza por el [contexto y avance en `.agents/docs`](.agents/docs/README.md).
 
@@ -51,6 +51,6 @@ El catálogo está en `~/Library/Application Support/studio.audioatlas.desktop/c
 
 Se prueban WAV reales generados localmente y un corpus propio convertido a WAV, AIFF, FLAC, MP3, M4A, AAC y OGG. Las siete muestras superaron generación de onda, apertura, seek e inicio de loop; esto no cubre todas las variantes ni garantiza precisión de loop en formatos comprimidos. Symphonia detecta el contenido y obtiene el códec; WAV, AIFF, FLAC, MP3, AAC, M4A y OGG son candidatos por extensión y dependen de los códecs admitidos. La columna **Formato** refleja la extensión; el inspector muestra además el códec detectado. La validación completa de cada combinación de contenedor y códec está pendiente. No se analiza BPM ni tonalidad.
 
-El motor provisional Rodio/Symphonia decodifica en un hilo dedicado y alimenta la salida mediante un búfer fijo, sin enviar PCM al frontend. Admite de 1 a 16 canales (aplicando downmix determinista a estéreo en preescucha a partir de 3 canales, sin tocar el archivo original). Permite elegir dispositivo de salida vía `rodio::cpal` y aplica fades lineales de 5 ms al iniciar, pausar, reanudar, hacer seek o detener. La forma de onda se calcula por bloques bajo demanda y se guarda en una caché regenerable por SHA-256, limitada a 128 entradas. El loop A/B mantiene memoria acotada. La validación audible de los fades/downmix, la recuperación en vivo ante desconexión de hardware y la prueba manual soltando un arrastre dentro de Ableton Live siguen pendientes. La cancelación del escaneo se comprueba entre archivos, no interrumpe una llamada al decoder.
+El motor provisional Rodio/Symphonia decodifica en un hilo dedicado y alimenta la salida mediante un búfer fijo, sin enviar PCM al frontend. Admite de 1 a 16 canales (aplicando downmix determinista a estéreo en preescucha a partir de 3 canales, sin tocar el archivo original). Permite elegir dispositivo de salida vía `rodio::cpal` y aplica fades lineales de 5 ms al iniciar, pausar, reanudar, hacer seek o detener. La forma de onda se calcula por bloques bajo demanda y se guarda en una caché regenerable por SHA-256, limitada a 128 entradas. El loop A/B mantiene memoria acotada. La prueba ante desconexión abrupta de hardware y la cancelación dentro de una lectura bloqueada del decoder siguen pendientes.
 
 Consulta [estado y validación](docs/STATUS.md), [arquitectura](docs/ARCHITECTURE.md) y [dependencias y licencias](docs/DEPENDENCIES.md).
