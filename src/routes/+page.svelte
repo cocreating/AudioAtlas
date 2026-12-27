@@ -15,6 +15,7 @@
     type SmartQuery,
     type DuplicateLocation,
     type DuplicateSummary,
+    type ExportProgress,
     type Job,
     type AudioDevice,
     type Cursor,
@@ -36,7 +37,8 @@
     next: null,
     scanning: false,
     activeJobs: 0,
-    queuePaused: false
+    queuePaused: false,
+    tray: []
   });
   let search = $state('');
   let searchInput: HTMLInputElement;
@@ -67,8 +69,9 @@
     underrunFrames: 0,
     error: null
   });
-  let tray = $state<AudioFile[]>([]);
   let busy = $state(false);
+  let exporting = $state(false);
+  let exportProgress = $state<ExportProgress | null>(null);
   let saving = $state(false);
   let loading = $state(false);
   let error = $state('');
@@ -94,6 +97,10 @@
     node.focus();
   }
 
+  const tray = $derived(data.tray);
+  const readyTrayIds = $derived(
+    tray.filter((f) => f.status === 'ready').map((f) => f.id)
+  );
   const dirty = $derived(
     selected !== null &&
       (tags !== selected.tags.join(', ') ||
@@ -254,7 +261,6 @@
         selected = null;
         selectedDuplicates = [];
       }
-      tray = tray.filter((f) => f.rootId !== removedId);
       managingRoot = false;
       notice =
         'Fuente quitada del catálogo. Los originales permanecen intactos.';
@@ -417,7 +423,6 @@
         notes = updated.notes;
         rating = updated.rating;
       }
-      tray = tray.map((f) => (f.id === file.id ? updated : f));
       notice = 'Anotaciones guardadas en tu catálogo.';
       await refresh();
     });
@@ -564,18 +569,47 @@
       if (selected?.id === file.id) void play(file);
     }
   }
-  function addToTray(file: AudioFile) {
-    if (!tray.some((f) => f.id === file.id)) tray = [...tray, file];
-    notice = 'Sonido añadido a la bandeja de esta sesión.';
+  async function addToTray(file: AudioFile) {
+    await run(async () => {
+      const added = await api.addToTray([file.id]);
+      notice = added
+        ? 'Sonido guardado en la bandeja de sesión.'
+        : 'Este sonido ya estaba en la bandeja.';
+      await refresh();
+    });
+  }
+  async function removeFromTray(fileId: string) {
+    await run(async () => {
+      await api.removeFromTray([fileId]);
+      notice = 'Sonido quitado de la bandeja.';
+      await refresh();
+    });
+  }
+  async function clearTrayAction() {
+    if (!tray.length) return;
+    await run(async () => {
+      await api.clearTray();
+      notice = 'Bandeja de sesión vaciada.';
+      await refresh();
+    });
   }
   async function exportTray() {
     busy = true;
+    exporting = true;
+    exportProgress = null;
     await run(async () => {
       const result = await api.export(tray.map((f) => f.id));
       if (result)
         notice = `${result.files.length} copias verificadas en ${result.directory}`;
     });
+    exporting = false;
+    exportProgress = null;
     busy = false;
+  }
+  function startNativeDrag(event: DragEvent, ids: string[]) {
+    if (!desktop || !ids.length) return;
+    event.preventDefault();
+    void run(() => api.dragFiles(ids));
   }
   function keyboard(event: KeyboardEvent) {
     if ((event.metaKey || event.ctrlKey) && event.key === 'f') {
@@ -644,6 +678,23 @@
           () => {
             void loadJobs();
             void refresh();
+          }
+        ],
+        [
+          'export-progress',
+          (payload: unknown) => {
+            exportProgress = payload as ExportProgress;
+          }
+        ],
+        [
+          'drag-finished',
+          (payload: unknown) => {
+            const p = payload as { status?: string; count?: number };
+            if (p?.status === 'dropped') {
+              notice = `${p.count ?? 1} ${
+                (p.count ?? 1) === 1 ? 'sonido entregado' : 'sonidos entregados'
+              } mediante arrastre nativo (copia/referencia sin mover originales).`;
+            }
           }
         ]
       ] as const) {
@@ -1011,7 +1062,10 @@
             <span class="source-manage-path">{activeRoot.path}</span>
           </div>
           <span class="source-manage-meta"
-            >{activeRoot.online ? 'Conectada' : 'Desconectada'} · Último escaneo:
+            >{activeRoot.online
+              ? 'Conectada'
+              : 'Desconectada'}{#if activeRoot.volumeUuid}
+              · Vol {activeRoot.volumeUuid.slice(0, 8)}{/if} · Último escaneo:
             {activeRoot.lastScan ?? 'pendiente'}</span
           >
         </div>
@@ -1255,6 +1309,8 @@
                       ><td
                         ><button
                           class="file-select"
+                          draggable={desktop && file.status === 'ready'}
+                          ondragstart={(e) => startNativeDrag(e, [file.id])}
                           onclick={() => select(file)}
                           ondblclick={() => play(file)}
                           ><span
@@ -1301,7 +1357,9 @@
                           ? 'Mono'
                           : file.channels === 2
                             ? 'Estéreo'
-                            : (file.channels ?? '—')}</td
+                            : file.channels
+                              ? `${file.channels} ch`
+                              : '—'}</td
                       ><td
                         ><button
                           class="icon-button"
@@ -1310,8 +1368,8 @@
                             : `Añadir ${file.name} a la bandeja`}
                           onclick={() =>
                             view === 'tray'
-                              ? (tray = tray.filter((f) => f.id !== file.id))
-                              : addToTray(file)}
+                              ? void removeFromTray(file.id)
+                              : void addToTray(file)}
                           ><Icon
                             name={view === 'tray'
                               ? 'close'
@@ -1425,6 +1483,17 @@
               disabled={selected.status !== 'ready'}
               ><Icon name="play" size={15} />Escuchar</button
             ><button
+              type="button"
+              class="secondary drag-pill"
+              draggable={desktop && selected.status === 'ready'}
+              disabled={!desktop || selected.status !== 'ready'}
+              title="Mantén pulsado y arrastra hacia Ableton Live o Finder"
+              ondragstart={(e) => startNativeDrag(e, [selected!.id])}
+              onclick={() =>
+                (notice =
+                  'Mantén pulsado este botón (o cualquier fila) y arrastra hacia Ableton Live o Finder.')}
+              ><Icon name="grip" size={15} />Arrastrar</button
+            ><button
               class="icon-button"
               class:favorite={selected.favorite}
               aria-label="Favorito"
@@ -1488,6 +1557,12 @@
               <dt>Tamaño</dt>
               <dd>{bytes(selected.size)}</dd>
             </div>
+            {#if selected.channels && selected.channels > 2}
+              <div>
+                <dt>Canales</dt>
+                <dd>{selected.channels} ch (preescucha downmix estéreo)</dd>
+              </div>
+            {/if}
           </dl>
           {#if selected.error}<p class="decoder-error">{selected.error}</p>{/if}
           <form
@@ -1611,17 +1686,50 @@
     {/if}
     <div class="session-bar">
       <Icon name="tray" /><strong>Bandeja de sesión</strong><span
-        >{tray.length
-          ? `${tray.length} sonidos preparados`
-          : 'Guarda aquí los sonidos para tu próximo proyecto'}</span
-      ><button
-        class="secondary"
-        disabled={!tray.length || busy}
-        onclick={exportTray}
-        ><Icon name="arrow" size={15} />{busy
-          ? 'Espera…'
-          : 'Exportar copias'}</button
+        >{exporting && exportProgress
+          ? `Exportando ${exportProgress.completedFiles}/${exportProgress.totalFiles} · ${exportProgress.current || 'verificando…'}`
+          : tray.length
+            ? `${tray.length} sonidos guardados en bandeja`
+            : 'Guarda aquí los sonidos para tu próximo proyecto'}</span
       >
+      <div class="session-actions">
+        {#if tray.length && !exporting}
+          <button
+            type="button"
+            class="text-button"
+            onclick={() => void clearTrayAction()}>Vaciar</button
+          >
+        {/if}
+        {#if desktop && readyTrayIds.length && !exporting}
+          <button
+            type="button"
+            class="secondary drag-pill"
+            draggable={true}
+            title="Mantén pulsado y arrastra el lote hacia Ableton Live o Finder"
+            ondragstart={(e) => startNativeDrag(e, readyTrayIds)}
+            onclick={() =>
+              (notice =
+                'Mantén pulsado "Arrastrar lote" y suelta sobre Ableton Live o Finder.')}
+            ><Icon name="grip" size={14} />Arrastrar lote ({readyTrayIds.length})</button
+          >
+        {/if}
+        {#if exporting}
+          <button
+            type="button"
+            class="secondary"
+            onclick={() => void run(api.cancelExport)}>Cancelar</button
+          >
+        {:else}
+          <button
+            class="secondary"
+            disabled={!tray.length || busy}
+            onclick={exportTray}
+            ><Icon name="arrow" size={15} />{busy
+              ? 'Espera…'
+              : 'Exportar copias'}</button
+          >
+        {/if}
+      </div>
     </div>
   </main>
   <footer class="player" aria-label="Reproductor de audio">

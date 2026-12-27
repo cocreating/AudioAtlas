@@ -16,6 +16,57 @@ use std::{
 };
 
 const BUFFER_FRAMES: usize = 16_384;
+const MAX_SOURCE_CHANNELS: u16 = 16;
+
+/// Fold 3..=16 interleaved channels down to stereo for auditioning without clipping
+/// or altering original files. Mono (1ch) and stereo (2ch) pass through untouched.
+fn downmix_to_stereo(samples: &[f32]) -> [f32; 2] {
+    use std::f32::consts::FRAC_1_SQRT_2;
+    match samples.len() {
+        0 => [0.0, 0.0],
+        1 => [samples[0], 0.0],
+        2 => [samples[0], samples[1]],
+        3 => {
+            // 3.0 (L, R, C)
+            let scale = 1.0 / (1.0 + FRAC_1_SQRT_2);
+            let center = FRAC_1_SQRT_2 * samples[2];
+            [(samples[0] + center) * scale, (samples[1] + center) * scale]
+        }
+        4 => {
+            // Quad (FL, FR, RL, RR)
+            [
+                0.5 * (samples[0] + samples[2]),
+                0.5 * (samples[1] + samples[3]),
+            ]
+        }
+        6 => {
+            // 5.1 SMPTE/WAV (L, R, C, LFE, SL, SR); LFE is omitted in audition downmix.
+            let scale = 1.0 / (1.0 + 2.0 * FRAC_1_SQRT_2);
+            let center = FRAC_1_SQRT_2 * samples[2];
+            [
+                (samples[0] + center + FRAC_1_SQRT_2 * samples[4]) * scale,
+                (samples[1] + center + FRAC_1_SQRT_2 * samples[5]) * scale,
+            ]
+        }
+        n => {
+            let (mut l_sum, mut r_sum) = (0.0f32, 0.0f32);
+            let (mut l_cnt, mut r_cnt) = (0usize, 0usize);
+            for (idx, &sample) in samples.iter().take(n).enumerate() {
+                if idx % 2 == 0 {
+                    l_sum += sample;
+                    l_cnt += 1;
+                } else {
+                    r_sum += sample;
+                    r_cnt += 1;
+                }
+            }
+            [
+                if l_cnt > 0 { l_sum / l_cnt as f32 } else { 0.0 },
+                if r_cnt > 0 { r_sum / r_cnt as f32 } else { 0.0 },
+            ]
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 pub struct LoopRegion {
     pub start: f64,
@@ -68,11 +119,12 @@ impl BufferedAudio {
             let result = (|| -> Result<(), String> {
                 let mut decoder = Decoder::try_from(File::open(path).map_err(|e| e.to_string())?)
                     .map_err(|e| e.to_string())?;
-                let channels = decoder.channels();
+                let source_channels = decoder.channels();
                 let rate = decoder.sample_rate();
-                if !(1..=2).contains(&channels) || rate == 0 {
-                    return Err("La preescucha admite mono y estéreo".into());
+                if !(1..=MAX_SOURCE_CHANNELS).contains(&source_channels) || rate == 0 {
+                    return Err("La preescucha admite entre 1 y 16 canales".into());
                 }
+                let out_channels = source_channels.min(2);
                 let duration = decoder
                     .total_duration()
                     .map(|d| d.as_secs_f64())
@@ -128,14 +180,22 @@ impl BufferedAudio {
                         }
                         break;
                     };
-                    let second = if channels == 2 {
-                        decoder.next().ok_or("Frame estéreo incompleto")?
+                    let samples = if source_channels == 1 {
+                        [first, 0.0]
+                    } else if source_channels == 2 {
+                        let second = decoder.next().ok_or("Frame estéreo incompleto")?;
+                        [first, second]
                     } else {
-                        0.0
+                        let mut raw = [0.0f32; MAX_SOURCE_CHANNELS as usize];
+                        raw[0] = first;
+                        for slot in raw.iter_mut().take(source_channels as usize).skip(1) {
+                            *slot = decoder.next().ok_or("Frame multicanal incompleto")?;
+                        }
+                        downmix_to_stereo(&raw[..source_channels as usize])
                     };
                     frame_index += 1;
                     let mut frame = Frame {
-                        samples: [first, second],
+                        samples,
                         position: frame_index,
                     };
                     loop {
@@ -151,12 +211,12 @@ impl BufferedAudio {
                     buffered += 1;
                     if buffered == 1024 {
                         if let Some(tx) = ready.take() {
-                            let _ = tx.send(Ok((channels, rate, duration)));
+                            let _ = tx.send(Ok((out_channels, rate, duration)));
                         }
                     }
                 }
                 if let Some(tx) = ready.take() {
-                    let _ = tx.send(Ok((channels, rate, duration)));
+                    let _ = tx.send(Ok((out_channels, rate, duration)));
                 }
                 Ok(())
             })();
@@ -348,5 +408,61 @@ mod tests {
         ] {
             assert!(range.validate(1.0).is_err());
         }
+    }
+
+    #[test]
+    fn multichannel_downmixes_quad_and_5_1_to_stereo_without_clipping() {
+        let temp = tempfile::tempdir().unwrap();
+        let quad = temp.path().join("quad.wav");
+        {
+            let mut w = hound::WavWriter::create(
+                &quad,
+                hound::WavSpec {
+                    channels: 4,
+                    sample_rate: 8000,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                },
+            )
+            .unwrap();
+            for _ in 0..2048 {
+                for ch in [16384i16, -16384, 16384, -16384] {
+                    w.write_sample(ch).unwrap();
+                }
+            }
+            w.finalize().unwrap();
+        }
+        let mut quad_src = BufferedAudio::open(quad, 0.0, None).unwrap();
+        assert_eq!(quad_src.channels(), 2);
+        let l = quad_src.next().unwrap();
+        let r = quad_src.next().unwrap();
+        assert!((l - 0.5).abs() < 1e-4);
+        assert!((r + 0.5).abs() < 1e-4);
+
+        let surround = temp.path().join("surround51.wav");
+        {
+            let mut w = hound::WavWriter::create(
+                &surround,
+                hound::WavSpec {
+                    channels: 6,
+                    sample_rate: 8000,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                },
+            )
+            .unwrap();
+            for _ in 0..2048 {
+                for _ in 0..6 {
+                    w.write_sample(i16::MAX).unwrap();
+                }
+            }
+            w.finalize().unwrap();
+        }
+        let mut sur_src = BufferedAudio::open(surround, 0.0, None).unwrap();
+        assert_eq!(sur_src.channels(), 2);
+        let sl = sur_src.next().unwrap();
+        let sr = sur_src.next().unwrap();
+        assert!((0.99..=1.0).contains(&sl));
+        assert!((0.99..=1.0).contains(&sr));
     }
 }

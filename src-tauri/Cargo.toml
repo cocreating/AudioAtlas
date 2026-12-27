@@ -25,6 +25,8 @@ tempfile = "3"
 rodio = { version = "=0.21.1", default-features = false, features = ["playback", "symphonia-all"] }
 symphonia = { version = "0.5", features = ["all"] }
 ringbuf = "=0.4.8"
+drag = "=2.1.0"
+libc = "0.2"
 
 [dev-dependencies]
 hound = "3.5"

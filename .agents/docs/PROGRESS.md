@@ -1,8 +1,18 @@
 # Avance y continuidad
 
-Actualizado: 26 de diciembre de 2026.
+Actualizado: 27 de diciembre de 2026.
 
-## Incremento 06 · gestión de fuentes, cola persistente, fades y selección de salida
+## Incremento 07 · arrastre nativo macOS, bandeja persistente, exportación reforzada, downmix multicanal, `volume_uuid` y benchmark 100k
+
+- Arrastre nativo hacia macOS (`drag = "=2.1.0"`, `DragMode::Copy`, icono PNG embebido): comando Rust `drag_files` que sólo acepta IDs del catálogo (1..=100), valida y deduplica rutas canónicas dentro de raíces autorizadas (`resolve_drag_paths`) e inicia `NSDraggingSession` en el hilo principal de AppKit. Conectado en UI Svelte 5 desde filas listas, botón **Arrastrar** del inspector y **Arrastrar lote** en la barra de sesión. La prueba interactiva soltando con el ratón dentro de Ableton Live 12 Suite queda lista para validación manual del usuario.
+- Migración `004_tray.sql` (`user_version = 4`): tabla `tray_items` persistente entre cierres y respaldos, con cascada al retirar fuentes y retrocompatibilidad completa al restaurar respaldos v2 y v3.
+- Exportación reforzada: comprobación previa de espacio libre en el volumen destino (`libc::statvfs`, tamaño del lote + 16 MiB de margen), emisión de progreso (`export-progress`) y cancelación cooperativa (`cancel_export`) entre bloques de 64 KiB (eliminando la carpeta si no se completó ningún archivo o conservando copias verificadas junto a `export-canceled.json`).
+- Identidad de volumen `volume_uuid` en macOS: consulta directa vía `libc::statfs` + `getattrlist` (`ATTR_VOL_UUID`, sin shell ni subprocesos). Rellena automáticamente raíces migradas y bloquea que un volumen distinto montado en la misma ruta marque registros como `missing`.
+- Preescucha multicanal (`audio_stream.rs`): downmix determinista sin clipping de 3..=16 canales a estéreo (3.0 LRC, 4.0 quad, 5.1 SMPTE sin LFE y reparto par/impar promediado), manteniendo intactos 1 ch y 2 ch y sin modificar archivos originales.
+- Benchmark aislado (`src-tauri/examples/bench_phase1.rs`, `--release` en arm64): siembra 100.000 registros + FTS5 + colección en `0,96 s`; 200 consultas calientes combinadas dan `p50 = 69,11 ms`, `p95 = 88,42 ms`, `max = 89,00 ms` (`< 200 ms`); 30 aperturas `BufferedAudio::open` sobre WAV estéreo real de 180 s (`31,75 MB`) dan `p50 = 0,05 ms`, `p95 = 0,06 ms`, `max = 0,07 ms` (`< 300 ms`).
+- Validación: `npm run check` (0/0), `cargo clippy --all-targets -- -D warnings` (0 advertencias), 22 pruebas unitarias Rust satisfactorias, `verify_vertical --audio` correcto y bundle macOS debug compilado (`41,80 MiB`).
+
+## Incremento 06 · gestión de fuentes, cola persistente, fades y selección de salida (histórico)
 
 - Migración `003_jobs.sql` (`user_version = 3`): tabla persistente `jobs` con estados `queued`, `running`, `paused`, `interrupted`, `completed`, `canceled` y `failed`, índices por estado/prioridad y por fuente. `validate_catalog_snapshot` acepta respaldos v2 (9 tablas) y v3 (10 tablas); `apply_pending_restore` migra automáticamente respaldos v2 restaurados a v3.
 - Gestión de fuentes en `catalog.rs`: exclusiones glob configurables (`*`, `?`, insensibles a mayúsculas) aplicadas al recorrer directorios y archivos sin descender en carpetas excluidas; `remove_root` transaccional que elimina sólo los registros del catálogo (bloqueando si hay un escaneo activo) y deja los audios originales intactos.
@@ -119,12 +129,10 @@ La última compilación incluye el ajuste para mantener bandeja y reproductor vi
 
 ## Límites actuales
 
-- El escaneo no tiene watcher, timeout/cancelación dentro del decoder ni identidad de volumen UUID.
-- Hay paginación acotada, no tabla virtualizada ni cancelación real de SQL.
-- Faltan escucha validada de fades, prueba en hardware real de desconexión de salida, downmix multicanal y regiones persistentes. Waveform y loop temporal están implementados en el incremento 02; fades de 5 ms y selección de salida en el incremento 06.
-- Colecciones, consultas guardadas, rating, duplicados exactos, respaldo/restauración del catálogo (v2 y v3), gestión de fuentes/exclusiones y cola persistente tienen interfaz y backend. Persistencia de bandeja sigue pendiente.
-- La exportación todavía no comprueba espacio antes del lote ni muestra progreso/cancelación.
-- La distribución de FFmpeg/ffprobe, el inventario transitivo de licencias, la firma/notarización y el arrastre nativo a Live siguen pendientes.
+- El escaneo no tiene watcher automático del sistema de archivos ni timeout dentro de una lectura bloqueada del decoder.
+- Hay paginación acotada por cursor (100 filas), no tabla virtualizada ni cancelación real de consultas SQL en curso.
+- Faltan validación manual interactiva del arrastre dentro de Ableton Live 12 Suite, escucha humana de fades/downmix, prueba en hardware real de desconexión de salida y regiones persistentes.
+- La distribución empaquetada de FFmpeg/ffprobe, el inventario transitivo de licencias (SBOM) y la firma/notarización macOS siguen pendientes.
 
 ## Próximo trabajo recomendado
 

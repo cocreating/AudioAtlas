@@ -114,6 +114,7 @@ export interface Library {
   scanning: boolean;
   activeJobs: number;
   queuePaused: boolean;
+  tray: AudioFile[];
 }
 
 export interface LoopRegion {
@@ -159,6 +160,16 @@ export interface Annotation {
   status?: string;
 }
 
+export interface ExportProgress {
+  completedFiles: number;
+  totalFiles: number;
+  copiedBytes: number;
+  totalBytes: number;
+  current: string;
+  done: boolean;
+  canceled: boolean;
+}
+
 export interface ExportResult {
   directory: string;
   files: { sourceId: string; destinationName: string; sha256: string }[];
@@ -201,8 +212,13 @@ export const api = {
   control: (control: Control) => invoke<void>('transport', { control }),
   player: () => invoke<Player>('player_state'),
   audioDevices: () => invoke<AudioDevice[]>('audio_devices'),
+  addToTray: (ids: string[]) => invoke<number>('add_to_tray', { ids }),
+  removeFromTray: (ids: string[]) => invoke<void>('remove_from_tray', { ids }),
+  clearTray: () => invoke<void>('clear_tray'),
   export: (ids: string[]) =>
     invoke<ExportResult | null>('export_files', { ids }),
+  cancelExport: () => invoke<void>('cancel_export'),
+  dragFiles: (ids: string[]) => invoke<void>('drag_files', { ids }),
   backupCatalog: () => invoke<string | null>('backup_catalog'),
   prepareCatalogRestore: () => invoke<boolean>('prepare_catalog_restore'),
   startupIssue: () => invoke<string | null>('startup_issue'),

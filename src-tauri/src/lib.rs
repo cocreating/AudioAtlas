@@ -5,6 +5,7 @@ pub mod jobs;
 pub mod playback;
 pub mod waveform;
 
+use std::sync::{atomic::AtomicBool, Arc};
 use tauri::{Emitter, Manager};
 
 pub struct AppState {
@@ -12,6 +13,8 @@ pub struct AppState {
     pub jobs: jobs::JobRunner,
     pub playback: playback::Playback,
     pub waveforms: waveform::Waveforms,
+    pub exporting: Arc<AtomicBool>,
+    pub cancel_export: Arc<AtomicBool>,
     pub startup_issue: Option<String>,
 }
 
@@ -57,6 +60,8 @@ pub fn run() {
                 jobs: runner,
                 playback: playback::Playback::start(),
                 waveforms: waveform::Waveforms::new(app.path().app_cache_dir()?.join("waveforms")),
+                exporting: Arc::new(AtomicBool::new(false)),
+                cancel_export: Arc::new(AtomicBool::new(false)),
                 startup_issue,
             });
             Ok(())
@@ -79,7 +84,12 @@ pub fn run() {
             commands::transport,
             commands::player_state,
             commands::audio_devices,
+            commands::add_to_tray,
+            commands::remove_from_tray,
+            commands::clear_tray,
             commands::export_files,
+            commands::cancel_export,
+            commands::drag_files,
             commands::backup_catalog,
             commands::prepare_catalog_restore,
             commands::startup_issue,

@@ -1559,6 +1559,26 @@ main {
   font-size: 0.72rem;
   padding: 0 22px 0 8px;
 }
+.session-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.drag-pill:not(:disabled) {
+  cursor: grab;
+  border-style: dashed;
+}
+.drag-pill:not(:disabled):active {
+  cursor: grabbing;
+}
+.file-select[draggable='true'] {
+  cursor: grab;
+}
+.file-select[draggable='true']:active {
+  cursor: grabbing;
+}
 @media (min-width: 60em) {
   .player {
     grid-template-columns: 0.9fr 1fr 1fr;

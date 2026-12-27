@@ -1,12 +1,12 @@
 # Contexto del proyecto
 
-Actualizado: 26 de diciembre de 2026.
+Actualizado: 27 de diciembre de 2026.
 
 ## Producto y alcance
 
 Audio Atlas es una aplicación de escritorio local para catalogar, buscar, escuchar, etiquetar y reunir audios para composición y trabajo con Ableton Live. Indexa archivos donde están y guarda organización virtual en su catálogo. No mueve ni modifica originales.
 
-La implementación actual es el incremento 06: vertical ejecutable con waveform, loop A/B, fades cortos de 5 ms, selector de salida de audio, colecciones, consultas guardadas, valoraciones, duplicados exactos reconciliados, respaldo/restauración (v2 y v3), gestión de fuentes/exclusiones y cola persistente de escaneo. La fase 1 completa de la propuesta todavía no está aceptada. No ampliar a análisis musical, IA, similitud, Link ni automatización del DAW antes de completar y verificar los fundamentos.
+La implementación actual es el incremento 07: vertical ejecutable con waveform, loop A/B, fades cortos de 5 ms, downmix multicanal (3–16 ch → estéreo), selector de salida de audio, colecciones, consultas guardadas, valoraciones, bandeja de sesión persistente, exportación con verificación de espacio libre/progreso/cancelación, arrastre nativo macOS por IDs autorizados (`drag 2.1.0`), duplicados exactos reconciliados, respaldo/restauración (v2–v4), gestión de fuentes/exclusiones/`volume_uuid`, cola persistente de escaneo y benchmark aislado de 100.000 registros (`bench_phase1`). La fase 1 completa todavía requiere validación manual interactiva (soltar arrastre en Ableton Live 12 Suite, escucha humana y revisión en equipo limpio). No ampliar a análisis musical, IA, similitud, Link ni automatización del DAW antes de cerrar esa validación.
 
 ## Preferencias y decisiones vigentes
 
@@ -27,16 +27,18 @@ La implementación actual es el incremento 06: vertical ejecutable con waveform,
 | `src/lib/api.ts` | Contrato IPC y tipos del frontend |
 | `src/app.css` | Diseño propio, oscuro y adaptable |
 | `src-tauri/src/lib.rs` | Arranque, registro de comandos y estado |
-| `src-tauri/src/commands.rs` | IPC, diálogos y coordinación de tareas |
-| `src-tauri/src/catalog.rs` | Persistencia, escaneo con exclusiones, consultas, colecciones, duplicados, trabajos, anotaciones, exportación y pruebas |
+| `src-tauri/src/commands.rs` | IPC, arrastre nativo macOS (`drag_files`), diálogos y coordinación de tareas |
+| `src-tauri/src/catalog.rs` | Persistencia, escaneo con exclusiones/`volume_uuid`, consultas, colecciones, duplicados, trabajos, bandeja, exportación con progreso/espacio y pruebas |
 | `src-tauri/src/jobs.rs` | Coordinador de hilo único sobre la cola persistente `jobs` |
 | `src-tauri/src/playback.rs` | Motor nativo con `FadeSource`, selección de dispositivo y canal de mensajes |
-| `src-tauri/src/audio_stream.rs` | Decoder dedicado, FIFO fijo y repetición A/B |
+| `src-tauri/src/audio_stream.rs` | Decoder dedicado, downmix multicanal (3–16 ch → estéreo), FIFO fijo y repetición A/B |
 | `src-tauri/src/waveform.rs` | Envolvente multinivel acotada, hash y caché regenerable |
+| `src-tauri/examples/bench_phase1.rs` | Benchmark aislado de 100.000 registros SQLite/FTS5 y prefill WAV 180 s |
 | `src-tauri/examples/verify_codecs.rs` | Compatibilidad básica del corpus de siete formatos |
 | `src-tauri/migrations/001_catalog.sql` | roots, files, annotations, FTS y exports |
 | `src-tauri/migrations/002_phase1.sql` | colecciones, consultas guardadas, valoraciones, exclusiones y hashes |
 | `src-tauri/migrations/003_jobs.sql` | cola persistente de escaneo (`jobs`) |
+| `src-tauri/migrations/004_tray.sql` | bandeja de sesión persistente (`tray_items`) |
 | `src-tauri/examples/verify_vertical.rs` | Comprobación aislada del catálogo y salida de audio |
 | `scripts/create-fixtures.py` | Generación reproducible de audios propios para pruebas |
 

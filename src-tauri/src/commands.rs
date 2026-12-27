@@ -1,12 +1,16 @@
 use crate::{
     catalog::{
-        Annotation, Collection, DuplicateLocation, DuplicateSummary, ExportResult, Job, Library,
-        Query, SmartQuery,
+        Annotation, Catalog, Collection, DuplicateLocation, DuplicateSummary, ExportResult, Job,
+        Library, Query, SmartQuery,
     },
     playback::{AudioDevice, Control, PlayerState},
     AppState,
 };
-use tauri::{AppHandle, Emitter, Manager};
+use std::{
+    path::PathBuf,
+    sync::{atomic::Ordering, mpsc},
+};
+use tauri::{AppHandle, Emitter, Manager, Window};
 use tauri_plugin_dialog::DialogExt;
 
 async fn blocking<T: Send + 'static>(
@@ -169,31 +173,140 @@ pub async fn audio_devices() -> Result<Vec<AudioDevice>, String> {
 }
 
 #[tauri::command]
+pub async fn add_to_tray(app: AppHandle, ids: Vec<String>) -> Result<usize, String> {
+    let catalog = app.state::<AppState>().catalog.clone();
+    blocking(move || catalog.add_to_tray(&ids).map_err(|e| e.to_string())).await
+}
+
+#[tauri::command]
+pub async fn remove_from_tray(app: AppHandle, ids: Vec<String>) -> Result<(), String> {
+    let catalog = app.state::<AppState>().catalog.clone();
+    blocking(move || catalog.remove_from_tray(&ids).map_err(|e| e.to_string())).await
+}
+
+#[tauri::command]
+pub async fn clear_tray(app: AppHandle) -> Result<(), String> {
+    let catalog = app.state::<AppState>().catalog.clone();
+    blocking(move || catalog.clear_tray().map_err(|e| e.to_string())).await
+}
+
+#[tauri::command]
 pub async fn export_files(
     app: AppHandle,
     ids: Vec<String>,
 ) -> Result<Option<ExportResult>, String> {
+    let state = app.state::<AppState>();
+    if state.exporting.swap(true, Ordering::SeqCst) {
+        return Err("Ya hay una exportación en curso".into());
+    }
+    state.cancel_export.store(false, Ordering::SeqCst);
+    let exporting = state.exporting.clone();
+    let cancel = state.cancel_export.clone();
+    let catalog = state.catalog.clone();
     let dialog_app = app.clone();
-    let destination = blocking(move || {
+    let picked = blocking(move || {
         Ok(dialog_app
             .dialog()
             .file()
             .set_title("Elegir destino para las copias")
             .blocking_pick_folder())
     })
-    .await?;
-    let Some(destination) = destination else {
-        return Ok(None);
+    .await;
+    let destination = match picked {
+        Ok(Some(folder)) => folder,
+        Ok(None) => {
+            exporting.store(false, Ordering::SeqCst);
+            return Ok(None);
+        }
+        Err(error) => {
+            exporting.store(false, Ordering::SeqCst);
+            return Err(error);
+        }
     };
-    let path = destination.into_path().map_err(|e| e.to_string())?;
-    let catalog = app.state::<AppState>().catalog.clone();
-    blocking(move || {
+    let path = match destination.into_path() {
+        Ok(p) => p,
+        Err(error) => {
+            exporting.store(false, Ordering::SeqCst);
+            return Err(error.to_string());
+        }
+    };
+    let emit_app = app.clone();
+    let result = blocking(move || {
         catalog
-            .export(&ids, &path)
+            .export_with_progress(&ids, &path, &cancel, |progress| {
+                let _ = emit_app.emit("export-progress", progress);
+            })
             .map(Some)
             .map_err(|e| e.to_string())
     })
-    .await
+    .await;
+    exporting.store(false, Ordering::SeqCst);
+    result
+}
+
+#[tauri::command]
+pub fn cancel_export(app: AppHandle) {
+    app.state::<AppState>()
+        .cancel_export
+        .store(true, Ordering::SeqCst);
+}
+
+pub fn resolve_drag_paths(catalog: &Catalog, ids: &[String]) -> Result<Vec<PathBuf>, String> {
+    if ids.is_empty() || ids.len() > 100 {
+        return Err("Selecciona entre 1 y 100 sonidos para arrastrar".into());
+    }
+    let mut paths = Vec::with_capacity(ids.len());
+    for id in ids {
+        let resolved = catalog.resolve(id).map_err(|e| e.to_string())?;
+        if !paths.contains(&resolved) {
+            paths.push(resolved);
+        }
+    }
+    Ok(paths)
+}
+
+#[tauri::command]
+pub async fn drag_files(app: AppHandle, window: Window, ids: Vec<String>) -> Result<(), String> {
+    let catalog = app.state::<AppState>().catalog.clone();
+    let paths = blocking(move || resolve_drag_paths(&catalog, &ids)).await?;
+    #[cfg(target_os = "macos")]
+    {
+        let (tx, rx) = mpsc::channel();
+        let emit_app = app.clone();
+        let count = paths.len();
+        app.run_on_main_thread(move || {
+            let icon = drag::Image::Raw(include_bytes!("../icons/32x32.png").to_vec());
+            let options = drag::Options {
+                skip_animatation_on_cancel_or_failure: false,
+                mode: drag::DragMode::Copy,
+            };
+            let started = drag::start_drag(
+                &window,
+                drag::DragItem::Files(paths),
+                icon,
+                move |result, _| {
+                    let status = match result {
+                        drag::DragResult::Dropped => "dropped",
+                        drag::DragResult::Cancel => "canceled",
+                    };
+                    let _ = emit_app.emit(
+                        "drag-finished",
+                        serde_json::json!({ "status": status, "count": count }),
+                    );
+                },
+                options,
+            )
+            .map_err(|e| format!("No se pudo iniciar el arrastre nativo: {e}"));
+            let _ = tx.send(started);
+        })
+        .map_err(|e| e.to_string())?;
+        rx.recv().map_err(|e| e.to_string())?
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (window, paths);
+        Err("El arrastre nativo sólo está habilitado en macOS".into())
+    }
 }
 
 #[tauri::command]
@@ -412,4 +525,48 @@ pub async fn get_file_duplicates(
 pub async fn duplicate_summary(app: AppHandle) -> Result<DuplicateSummary, String> {
     let catalog = app.state::<AppState>().catalog.clone();
     blocking(move || catalog.duplicate_summary().map_err(|e| e.to_string())).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, sync::atomic::AtomicBool};
+
+    #[test]
+    fn resolve_drag_paths_enforces_authorized_roots_limits_and_dedup() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("authorized");
+        fs::create_dir(&root).unwrap();
+        let wav_path = root.join("sample.wav");
+        let mut w = hound::WavWriter::create(
+            &wav_path,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 8000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for _ in 0..800 {
+            w.write_sample(0i16).unwrap();
+        }
+        w.finalize().unwrap();
+
+        let catalog = Catalog::open(temp.path().join("catalog.sqlite")).unwrap();
+        let root_id = catalog.add_root(&root).unwrap();
+        catalog
+            .scan(&root_id, &AtomicBool::new(false), |_| {})
+            .unwrap();
+        let file_id = catalog.query(Query::default()).unwrap().files[0].id.clone();
+
+        assert!(resolve_drag_paths(&catalog, &[]).is_err());
+        let too_many: Vec<String> = (0..101).map(|_| file_id.clone()).collect();
+        assert!(resolve_drag_paths(&catalog, &too_many).is_err());
+        assert!(resolve_drag_paths(&catalog, &["unknown-id".into()]).is_err());
+
+        let resolved = resolve_drag_paths(&catalog, &[file_id.clone(), file_id.clone()]).unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0], wav_path.canonicalize().unwrap());
+    }
 }

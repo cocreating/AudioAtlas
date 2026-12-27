@@ -125,6 +125,7 @@ pub struct Library {
     pub scanning: bool,
     pub active_jobs: i64,
     pub queue_paused: bool,
+    pub tray: Vec<AudioFile>,
 }
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -186,6 +187,17 @@ pub struct ExportItem {
     pub destination_name: String,
     pub sha256: String,
 }
+#[derive(Serialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportProgress {
+    pub completed_files: usize,
+    pub total_files: usize,
+    pub copied_bytes: u64,
+    pub total_bytes: u64,
+    pub current: String,
+    pub done: bool,
+    pub canceled: bool,
+}
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportResult {
@@ -199,7 +211,7 @@ impl Catalog {
         let conn = catalog.connect()?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         let mut version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version > 3 {
+        if version > 4 {
             return Err("El catálogo pertenece a una versión más reciente".into());
         }
         if version == 0 {
@@ -224,6 +236,14 @@ impl Catalog {
                 include_str!("../migrations/003_jobs.sql")
             ))?;
             conn.pragma_update(None, "user_version", 3)?;
+            version = 3;
+        }
+        if version == 3 {
+            conn.execute_batch(&format!(
+                "BEGIN IMMEDIATE;\n{}\nCOMMIT;",
+                include_str!("../migrations/004_tray.sql")
+            ))?;
+            conn.pragma_update(None, "user_version", 4)?;
         }
         drop(conn);
         catalog.recover_interrupted_jobs()?;
@@ -253,12 +273,14 @@ impl Catalog {
             }
         }
         let id = Uuid::new_v4().to_string();
+        let volume_uuid = detect_volume_uuid(&path);
         conn.execute(
-            "INSERT INTO roots(id,path,name) VALUES (?1,?2,?3)",
+            "INSERT INTO roots(id,path,name,volume_uuid) VALUES (?1,?2,?3,?4)",
             params![
                 id,
                 path.to_str().ok_or("Ruta no válida en UTF-8")?,
-                path.file_name().unwrap_or_default().to_string_lossy()
+                path.file_name().unwrap_or_default().to_string_lossy(),
+                volume_uuid
             ],
         )?;
         Ok(id)
@@ -407,6 +429,10 @@ impl Catalog {
             [id],
         )?;
         tx.execute(
+            "DELETE FROM tray_items WHERE file_id IN (SELECT id FROM files WHERE root_id=?1)",
+            [id],
+        )?;
+        tx.execute(
             "DELETE FROM file_contents WHERE file_id IN (SELECT id FROM files WHERE root_id=?1)",
             [id],
         )?;
@@ -439,9 +465,30 @@ impl Catalog {
         if !root.is_dir() {
             return Err("Fuente desconectada; el catálogo y las etiquetas se conservan".into());
         }
+        let mut conn = self.connect()?;
+        let stored_uuid: Option<String> = conn.query_row(
+            "SELECT volume_uuid FROM roots WHERE id=?1",
+            [root_id],
+            |r| r.get(0),
+        )?;
+        let live_uuid = detect_volume_uuid(&root);
+        match (&stored_uuid, &live_uuid) {
+            (Some(saved), Some(live)) if saved != live => {
+                return Err(
+                    "El volumen montado en esta ruta no coincide con la fuente original; se conservan los registros"
+                        .into(),
+                );
+            }
+            (None, Some(live)) => {
+                conn.execute(
+                    "UPDATE roots SET volume_uuid=?1 WHERE id=?2",
+                    params![live, root_id],
+                )?;
+            }
+            _ => {}
+        }
         let exclusions = self.load_root_exclusions(root_id)?;
         let mut report = ScanProgress::default();
-        let mut conn = self.connect()?;
         for entry in WalkDir::new(&root)
             .follow_links(false)
             .into_iter()
@@ -600,15 +647,22 @@ impl Catalog {
             .query_map([], |r| {
                 let path: String = r.get(2)?;
                 let exclusions_raw: String = r.get(4)?;
+                let volume_uuid: Option<String> = r.get(6)?;
+                let dir_exists = Path::new(&path).is_dir();
+                let volume_matches = match (&volume_uuid, dir_exists) {
+                    (Some(saved), true) => detect_volume_uuid(Path::new(&path))
+                        .is_none_or(|live| live == *saved),
+                    _ => true,
+                };
                 Ok(Root {
                     id: r.get(0)?,
                     name: r.get(1)?,
-                    online: Path::new(&path).is_dir(),
+                    online: dir_exists && volume_matches,
                     path,
                     count: r.get(3)?,
                     exclusions: serde_json::from_str(&exclusions_raw).unwrap_or_default(),
                     last_scan: r.get(5)?,
-                    volume_uuid: r.get(6)?,
+                    volume_uuid,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -722,6 +776,7 @@ impl Catalog {
                 file.status = "offline".into();
             }
         }
+        let tray = self.list_tray_with_conn(&conn, &roots)?;
         Ok(Library {
             roots,
             files,
@@ -735,6 +790,7 @@ impl Catalog {
             scanning: false,
             active_jobs,
             queue_paused: false,
+            tray,
         })
     }
     pub fn annotate(&self, id: &str, mut annotation: Annotation) -> Result<()> {
@@ -1321,11 +1377,129 @@ impl Catalog {
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
     }
+    fn list_tray_with_conn(&self, conn: &Connection, roots: &[Root]) -> Result<Vec<AudioFile>> {
+        let mut stmt = conn.prepare(
+            "SELECT f.id,f.root_id,f.name,f.relative_path,f.size,f.format,f.codec,f.duration,f.sample_rate,\
+             f.channels,f.bit_depth,f.status,f.error,a.favorite,a.tags,a.notes,a.rating,a.status,\
+             MAX(0, COALESCE((SELECT COUNT(*) - 1 FROM file_contents fc2 WHERE fc2.hash = (SELECT hash FROM file_contents fc WHERE fc.file_id = f.id)), 0)) \
+             FROM tray_items t \
+             JOIN files f ON f.id = t.file_id \
+             JOIN annotations a ON a.file_id = f.id \
+             ORDER BY t.position ASC, t.added_at ASC",
+        )?;
+        let mut items = stmt
+            .query_map([], |r| {
+                Ok(AudioFile {
+                    id: r.get(0)?,
+                    root_id: r.get(1)?,
+                    name: r.get(2)?,
+                    relative_path: r.get(3)?,
+                    size: r.get(4)?,
+                    format: r.get(5)?,
+                    codec: r.get(6)?,
+                    duration: r.get(7)?,
+                    sample_rate: r.get(8)?,
+                    channels: r.get(9)?,
+                    bit_depth: r.get(10)?,
+                    status: r.get(11)?,
+                    error: r.get(12)?,
+                    favorite: r.get(13)?,
+                    tags: serde_json::from_str(&r.get::<_, String>(14)?).unwrap_or_default(),
+                    notes: r.get(15)?,
+                    rating: r.get(16)?,
+                    user_status: r.get(17)?,
+                    duplicate_count: r.get::<_, i64>(18)? as u32,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for file in &mut items {
+            if roots.iter().any(|r| r.id == file.root_id && !r.online) {
+                file.status = "offline".into();
+            }
+        }
+        Ok(items)
+    }
+    pub fn add_to_tray(&self, file_ids: &[String]) -> Result<usize> {
+        if file_ids.is_empty() {
+            return Ok(0);
+        }
+        if file_ids.len() > 1000 {
+            return Err("La bandeja admite hasta 1000 sonidos por operación".into());
+        }
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let mut next_pos: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(position), -1) + 1 FROM tray_items",
+            [],
+            |r| r.get(0),
+        )?;
+        let mut added = 0;
+        for file_id in file_ids {
+            let exists: bool = tx
+                .query_row("SELECT 1 FROM files WHERE id=?1", [file_id], |_| Ok(true))
+                .optional()?
+                .unwrap_or(false);
+            if !exists {
+                return Err("Archivo no encontrado en el catálogo".into());
+            }
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO tray_items (file_id, position) VALUES (?1, ?2)",
+                params![file_id, next_pos],
+            )?;
+            if inserted > 0 {
+                added += 1;
+                next_pos += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(added)
+    }
+    pub fn remove_from_tray(&self, file_ids: &[String]) -> Result<()> {
+        if file_ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        for file_id in file_ids {
+            tx.execute("DELETE FROM tray_items WHERE file_id=?1", [file_id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn clear_tray(&self) -> Result<()> {
+        let conn = self.connect()?;
+        conn.execute("DELETE FROM tray_items", [])?;
+        Ok(())
+    }
     pub fn export(&self, ids: &[String], destination: &Path) -> Result<ExportResult> {
+        self.export_with_progress(ids, destination, &AtomicBool::new(false), |_| {})
+    }
+    pub fn export_with_progress(
+        &self,
+        ids: &[String],
+        destination: &Path,
+        cancel: &AtomicBool,
+        mut progress: impl FnMut(ExportProgress),
+    ) -> Result<ExportResult> {
         if ids.is_empty() || ids.len() > 1000 {
             return Err("Selecciona entre 1 y 1000 archivos".into());
         }
         let destination = destination.canonicalize()?;
+        if !destination.is_dir() {
+            return Err("El destino elegido no es una carpeta válida".into());
+        }
+        let mut sources = Vec::with_capacity(ids.len());
+        let mut total_bytes = 0u64;
+        for source_id in ids {
+            let source = self.resolve(source_id)?;
+            let len = fs::metadata(&source)?.len();
+            total_bytes = total_bytes.saturating_add(len);
+            sources.push((source_id.clone(), source));
+        }
+        if let Ok(available) = available_disk_bytes(&destination) {
+            ensure_export_space(available, total_bytes)?;
+        }
+
         // A unique durable session folder prevents collisions with originals and other exports.
         let id = Uuid::new_v4().to_string();
         let directory = destination.join(format!("Audio Atlas {}", &id[..8]));
@@ -1334,9 +1508,34 @@ impl Catalog {
             directory: directory.to_string_lossy().into_owned(),
             files: Vec::new(),
         };
-        for source_id in ids {
-            let copied = (|| -> Result<ExportItem> {
-                let source = self.resolve(source_id)?;
+        let total_files = sources.len();
+        let mut copied_bytes = 0u64;
+        for (source_id, source) in sources {
+            if cancel.load(Ordering::Relaxed) {
+                return finish_canceled_export(
+                    &directory,
+                    &result.files,
+                    &mut progress,
+                    total_files,
+                    copied_bytes,
+                    total_bytes,
+                );
+            }
+            let current_name = source
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            progress(ExportProgress {
+                completed_files: result.files.len(),
+                total_files,
+                copied_bytes,
+                total_bytes,
+                current: current_name.clone(),
+                done: false,
+                canceled: false,
+            });
+            let mut canceled_mid_file = false;
+            let copied = (|| -> Result<Option<ExportItem>> {
                 let before = stamp(&source)?;
                 let filename = source
                     .file_name()
@@ -1348,12 +1547,17 @@ impl Catalog {
                 let mut hash = Sha256::new();
                 let mut buffer = [0u8; 65536];
                 loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        canceled_mid_file = true;
+                        return Ok(None);
+                    }
                     let n = input.read(&mut buffer)?;
                     if n == 0 {
                         break;
                     }
                     hash.update(&buffer[..n]);
                     output.write_all(&buffer[..n])?;
+                    copied_bytes = copied_bytes.saturating_add(n as u64);
                 }
                 output.as_file().sync_all()?;
                 let digest = format!("{:x}", hash.finalize());
@@ -1361,15 +1565,46 @@ impl Catalog {
                     return Err("El archivo cambió o la copia no se pudo verificar".into());
                 }
                 output.persist_noclobber(directory.join(&name))?;
-                Ok(ExportItem {
+                Ok(Some(ExportItem {
                     source_id: source_id.clone(),
                     source_path: source.to_string_lossy().into_owned(),
                     destination_name: name,
                     sha256: digest,
-                })
+                }))
             })();
+            if canceled_mid_file {
+                return finish_canceled_export(
+                    &directory,
+                    &result.files,
+                    &mut progress,
+                    total_files,
+                    copied_bytes,
+                    total_bytes,
+                );
+            }
             match copied {
-                Ok(item) => result.files.push(item),
+                Ok(Some(item)) => {
+                    result.files.push(item);
+                    progress(ExportProgress {
+                        completed_files: result.files.len(),
+                        total_files,
+                        copied_bytes,
+                        total_bytes,
+                        current: current_name,
+                        done: false,
+                        canceled: false,
+                    });
+                }
+                Ok(None) => {
+                    return finish_canceled_export(
+                        &directory,
+                        &result.files,
+                        &mut progress,
+                        total_files,
+                        copied_bytes,
+                        total_bytes,
+                    );
+                }
                 Err(error) => {
                     fs::write(
                         directory.join("export-error.json"),
@@ -1394,6 +1629,15 @@ impl Catalog {
             "INSERT INTO exports(id,destination,manifest) VALUES (?1,?2,?3)",
             params![id, result.directory, manifest],
         )?;
+        progress(ExportProgress {
+            completed_files: result.files.len(),
+            total_files,
+            copied_bytes,
+            total_bytes,
+            current: String::new(),
+            done: true,
+            canceled: false,
+        });
         Ok(result)
     }
 }
@@ -1477,23 +1721,168 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     }
     pi == p.len()
 }
+const EXPORT_SAFETY_MARGIN_BYTES: u64 = 16 * 1024 * 1024;
+
+fn ensure_export_space(available: u64, required: u64) -> Result<()> {
+    let needed = required.saturating_add(EXPORT_SAFETY_MARGIN_BYTES);
+    if available < needed {
+        return Err(format!(
+            "Espacio libre insuficiente en el destino ({:.1} MB disponibles, se requieren {:.1} MB)",
+            available as f64 / 1_048_576.0,
+            needed as f64 / 1_048_576.0
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn finish_canceled_export(
+    directory: &Path,
+    completed: &[ExportItem],
+    progress: &mut impl FnMut(ExportProgress),
+    total_files: usize,
+    copied_bytes: u64,
+    total_bytes: u64,
+) -> Result<ExportResult> {
+    progress(ExportProgress {
+        completed_files: completed.len(),
+        total_files,
+        copied_bytes,
+        total_bytes,
+        current: String::new(),
+        done: true,
+        canceled: true,
+    });
+    if completed.is_empty() {
+        let _ = fs::remove_dir(directory);
+        Err("Exportación cancelada".into())
+    } else {
+        let _ = fs::write(
+            directory.join("export-canceled.json"),
+            serde_json::to_vec_pretty(
+                &serde_json::json!({"canceled": true, "completed": completed}),
+            )?,
+        );
+        Err(format!(
+            "Exportación cancelada ({} copias verificadas conservadas en {})",
+            completed.len(),
+            directory.display()
+        )
+        .into())
+    }
+}
+
+#[cfg(unix)]
+fn available_disk_bytes(path: &Path) -> Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut vfs) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let block_size = if vfs.f_frsize > 0 {
+        vfs.f_frsize as u64
+    } else {
+        vfs.f_bsize as u64
+    };
+    #[allow(clippy::unnecessary_cast)]
+    Ok((vfs.f_bavail as u64).saturating_mul(block_size))
+}
+
+#[cfg(not(unix))]
+fn available_disk_bytes(_path: &Path) -> Result<u64> {
+    Err("No soportado".into())
+}
+
+#[cfg(target_os = "macos")]
+pub fn detect_volume_uuid(path: &Path) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    #[repr(C)]
+    struct DarwinAttrList {
+        bitmapcount: u16,
+        reserved: u16,
+        commonattr: u32,
+        volattr: u32,
+        dirattr: u32,
+        fileattr: u32,
+        forkattr: u32,
+    }
+    #[repr(C)]
+    struct VolUuidBuf {
+        length: u32,
+        uuid: [u8; 16],
+    }
+    extern "C" {
+        fn getattrlist(
+            path: *const libc::c_char,
+            attr_list: *mut libc::c_void,
+            attr_buf: *mut libc::c_void,
+            attr_buf_size: libc::size_t,
+            options: libc::c_ulong,
+        ) -> libc::c_int;
+    }
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c_path.as_ptr(), &mut sfs) } != 0 {
+        return None;
+    }
+    let mut alist = DarwinAttrList {
+        bitmapcount: 5,
+        reserved: 0,
+        commonattr: 0,
+        volattr: 0x8000_0000 | 0x0004_0000, // ATTR_VOL_INFO | ATTR_VOL_UUID
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    let mut buf = VolUuidBuf {
+        length: 0,
+        uuid: [0u8; 16],
+    };
+    let rc = unsafe {
+        getattrlist(
+            sfs.f_mntonname.as_ptr(),
+            (&mut alist as *mut DarwinAttrList).cast(),
+            (&mut buf as *mut VolUuidBuf).cast(),
+            std::mem::size_of::<VolUuidBuf>(),
+            0,
+        )
+    };
+    if rc != 0 || (buf.length as usize) < std::mem::size_of::<VolUuidBuf>() {
+        return None;
+    }
+    let b = buf.uuid;
+    Some(format!(
+        "{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    ))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn detect_volume_uuid(_path: &Path) -> Option<String> {
+    None
+}
+
 fn validate_catalog_snapshot(path: &Path) -> Result<()> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let integrity: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    let required_tables = match version {
-        2 => 9,
-        3 => 10,
+    let (required_tables, query) = match version {
+        2 => (
+            9,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type IN ('table','view') AND name IN ('roots','files','annotations','collections','collection_items','smart_queries','contents','file_contents','search')",
+        ),
+        3 => (
+            10,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type IN ('table','view') AND name IN ('roots','files','annotations','collections','collection_items','smart_queries','contents','file_contents','search','jobs')",
+        ),
+        4 => (
+            11,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type IN ('table','view') AND name IN ('roots','files','annotations','collections','collection_items','smart_queries','contents','file_contents','search','jobs','tray_items')",
+        ),
         _ => return Err("El archivo no es un respaldo válido del catálogo actual".into()),
     };
-    let tables: i64 = conn.query_row(
-        match version {
-            2 => "SELECT COUNT(*) FROM sqlite_master WHERE type IN ('table','view') AND name IN ('roots','files','annotations','collections','collection_items','smart_queries','contents','file_contents','search')",
-            _ => "SELECT COUNT(*) FROM sqlite_master WHERE type IN ('table','view') AND name IN ('roots','files','annotations','collections','collection_items','smart_queries','contents','file_contents','search','jobs')",
-        },
-        [],
-        |r| r.get(0),
-    )?;
+    let tables: i64 = conn.query_row(query, [], |r| r.get(0))?;
     let broken_references: i64 =
         conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
             r.get(0)
@@ -1743,14 +2132,14 @@ mod tests {
             .unwrap();
         }
 
-        // 2. Abre con Catalog::open, aplicando migraciones 002 y 003
+        // 2. Abre con Catalog::open, aplicando migraciones 002, 003 y 004
         let catalog = Catalog::open(db.clone()).unwrap();
         {
             let conn = catalog.connect().unwrap();
             let v: i64 = conn
                 .pragma_query_value(None, "user_version", |r| r.get(0))
                 .unwrap();
-            assert_eq!(v, 3);
+            assert_eq!(v, 4);
         }
 
         // 3. Verifica valores por defecto en registros migrados
@@ -2227,6 +2616,91 @@ mod tests {
             .unwrap()
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
+    }
+
+    #[test]
+    fn tray_persists_across_reopen_and_export_validates_space_and_cancellation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("pack");
+        let dest = temp.path().join("export");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&dest).unwrap();
+        let a = root.join("a.wav");
+        let b = root.join("b.wav");
+        wav(&a);
+        wav_value(&b, 120);
+
+        let db = temp.path().join("catalog.sqlite");
+        let catalog = Catalog::open(db.clone()).unwrap();
+        let root_id = catalog.add_root(&root).unwrap();
+        catalog
+            .scan(&root_id, &AtomicBool::new(false), |_| {})
+            .unwrap();
+
+        let files = catalog.query(Query::default()).unwrap().files;
+        let ids: Vec<String> = vec![files[1].id.clone(), files[0].id.clone()];
+        assert_eq!(catalog.add_to_tray(&ids).unwrap(), 2);
+        assert_eq!(catalog.add_to_tray(&ids).unwrap(), 0);
+
+        drop(catalog);
+        let reopened = Catalog::open(db).unwrap();
+        let lib = reopened.query(Query::default()).unwrap();
+        assert_eq!(lib.tray.len(), 2);
+        assert_eq!(lib.tray[0].id, ids[0]);
+        assert_eq!(lib.tray[1].id, ids[1]);
+
+        #[cfg(target_os = "macos")]
+        {
+            let uuid = lib.roots[0].volume_uuid.clone();
+            assert!(uuid.as_deref().is_some_and(|u| u.len() == 36));
+            reopened
+                .connect()
+                .unwrap()
+                .execute(
+                    "UPDATE roots SET volume_uuid='00000000-0000-0000-0000-000000000000' WHERE id=?1",
+                    [&root_id],
+                )
+                .unwrap();
+            assert!(reopened
+                .scan(&root_id, &AtomicBool::new(false), |_| {})
+                .is_err());
+            assert!(!reopened.query(Query::default()).unwrap().roots[0].online);
+            reopened
+                .connect()
+                .unwrap()
+                .execute(
+                    "UPDATE roots SET volume_uuid=?1 WHERE id=?2",
+                    params![uuid, root_id],
+                )
+                .unwrap();
+        }
+
+        // Free space validation rejects impossible quota without creating folders.
+        assert!(ensure_export_space(10 * 1024 * 1024, 1024).is_err());
+        assert!(ensure_export_space(20 * 1024 * 1024, 1024).is_ok());
+
+        // Pre-canceled export removes empty session folder cleanly.
+        let pre_canceled = AtomicBool::new(true);
+        assert!(reopened
+            .export_with_progress(&ids, &dest, &pre_canceled, |_| {})
+            .is_err());
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+
+        // Cancel after first file completes preserves verified first copy + report.
+        let cancel_mid = AtomicBool::new(false);
+        let res = reopened.export_with_progress(&ids, &dest, &cancel_mid, |p| {
+            if p.completed_files == 1 {
+                cancel_mid.store(true, Ordering::Relaxed);
+            }
+        });
+        assert!(res.is_err());
+        let export_dir = fs::read_dir(&dest).unwrap().next().unwrap().unwrap().path();
+        assert!(export_dir.join("export-canceled.json").is_file());
+
+        reopened.remove_from_tray(&[ids[0].clone()]).unwrap();
+        assert_eq!(reopened.query(Query::default()).unwrap().tray.len(), 1);
+        reopened.clear_tray().unwrap();
+        assert!(reopened.query(Query::default()).unwrap().tray.is_empty());
     }
 }
